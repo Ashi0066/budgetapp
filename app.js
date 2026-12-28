@@ -1,0 +1,412 @@
+(function () {
+'use strict';
+const C = Core, KEY = 'budget.v1';
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = new Intl.NumberFormat('en-GB', { style:'currency', currency:'GBP' });
+const gbp = p => fmt.format((p || 0) / 100);
+const P = v => C.parsePence(v) || 0;                       // pounds text -> pence
+const pounds = p => p ? (p / 100).toFixed(2) : '';
+const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0,10); };
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,8);
+const monthName = ym => new Date(ym + '-02').toLocaleDateString('en-GB', { month:'long', year:'numeric' });
+const short = ym => new Date(ym + '-02').toLocaleDateString('en-GB', { month:'short', year:'2-digit' });
+const CATS = ['Groceries','Eating out','Transport','Bills','Rent or mortgage','Subscriptions','Shopping','Health','Cash','Family','Holiday','Other'];
+const INCOME = ['Salary','Other income'];
+const CODES = ['884LX','1257L','BR','0T','D0'];
+const blankCalc = () => ({ salary:'', hours:37.5, rate:'', code:'884LX', custom:false, region:'ruk', month:today().slice(0,7), pensionPct:'', pensionType:'sacrifice', loan:'none', pg:false, overtime:[], ooh:[], expenses:[] });
+const blank = () => ({ v:1, txns:[], salary:[], loans:[], goals:[], budgets:{}, rules:{}, cardOpening:0, calc:blankCalc(), del:{}, settingsAt:0 });
+
+let db = blank(), readOnly = false;
+try {
+  const raw = localStorage.getItem(KEY);
+  if (raw) db = Object.assign(blank(), JSON.parse(raw));
+} catch (e) { readOnly = true; }
+db.calc = Object.assign(blankCalc(), db.calc);
+
+let month = today().slice(0,7), range = 'month', search = '', catFilter = '', pending = null;
+
+function save() {
+  if (readOnly) return toast('Saved data could not be read, so nothing will be overwritten.');
+  try { localStorage.setItem(KEY, JSON.stringify(db)); }
+  catch (e) { toast('Could not save. Phone storage may be full. Export a backup now.'); }
+}
+const touchSettings = () => { db.settingsAt = Date.now(); save(); };
+function upsert(list, item) {
+  item.u = Date.now(); if (!item.id) item.id = uid();
+  const i = db[list].findIndex(x => x.id === item.id);
+  if (i < 0) db[list].push(item); else db[list][i] = item;
+  delete db.del[item.id]; save();
+}
+function remove(list, id) { db[list] = db[list].filter(x => x.id !== id); db.del[id] = Date.now(); save(); }
+let toastTimer;
+function toast(t) { const n = $('toast'); n.textContent = t; n.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => n.hidden = true, 4000); }
+
+/* ---------- form sheet ---------- */
+function field(f) {
+  const id = 'f-' + f.k, v = f.v == null ? '' : f.v;
+  if (f.type === 'select') return `<label class="f">${esc(f.label)}<select id="${id}">${f.options.map(o => { const [val, text] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(val)}"${String(val) === String(v) ? ' selected' : ''}>${esc(text)}</option>`; }).join('')}</select></label>`;
+  const money = f.type === 'money';
+  return `<label class="f">${esc(f.label)}<input id="${id}" type="${money ? 'text' : f.type || 'text'}"${money ? ' inputmode="decimal"' : ''} value="${esc(v)}"${f.required ? ' required' : ''} autocomplete="off"></label>`;
+}
+function sheet(title, fields, onSave, onDelete) {
+  const d = $('sheet');
+  d.innerHTML = `<form><h2>${esc(title)}</h2>${fields.map(field).join('')}<p class="muted bad" id="f-err" hidden></p><div class="actions"><button type="button" class="btn" data-x>Cancel</button><button class="btn primary">Save</button></div>${onDelete ? '<button type="button" class="btn danger" data-del>Delete</button>' : ''}</form>`;
+  d.querySelector('[data-x]').onclick = () => d.close();
+  const del = d.querySelector('[data-del]');
+  if (del) del.onclick = () => { if (del.dataset.sure) { onDelete(); d.close(); render(); } else { del.dataset.sure = 1; del.textContent = 'Tap again to delete'; } };
+  d.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    const out = {}; for (const f of fields) out[f.k] = $('f-' + f.k).value.trim();
+    const bad = fields.find(f => (f.required && !out[f.k]) || (f.type === 'money' && out[f.k] && C.parsePence(out[f.k]) == null));
+    if (bad) { const m = $('f-err'); m.textContent = `Check "${bad.label}".`; m.hidden = false; return; }
+    onSave(out); d.close(); render();
+  };
+  d.showModal();
+}
+
+/* ---------- editors ---------- */
+const KINDS = [['spend','Spending'],['income','Money in'],['transfer','Transfer or card payment'],['lending','Lent, borrowed or repaid'],['saving','Moved to savings']];
+function editTxn(t) {
+  const n = t || { date:today(), desc:'', amount:0, account:'lloyds', type:'spend', cat:'Groceries' };
+  sheet(t ? 'Edit transaction' : 'Add transaction', [
+    { k:'amount', label:'Amount (£)', type:'money', v:pounds(Math.abs(n.amount)), required:true },
+    { k:'type', label:'Kind', type:'select', options:KINDS, v:n.type },
+    { k:'cat', label:'Category (for spending and income)', type:'select', options:[...new Set([...CATS, ...INCOME, 'Card payment', n.cat])], v:n.cat },
+    { k:'desc', label:'Note', v:n.desc },
+    { k:'date', label:'Date', type:'date', v:n.date, required:true },
+    { k:'account', label:'Account', type:'select', options:[['lloyds','Lloyds'],['aqua','Aqua card'],['cash','Cash']], v:n.account },
+    { k:'dir', label:'Direction (not needed for spending or income)', type:'select', options:[['out','Money out'],['in','Money in']], v:n.amount > 0 ? 'in' : 'out' }
+  ], o => {
+    const abs = Math.abs(P(o.amount));
+    const sign = o.type === 'income' ? 1 : o.type === 'spend' ? (n.type === 'spend' && n.amount > 0 ? 1 : -1) : o.dir === 'in' ? 1 : -1;
+    const cat = o.type === 'income' ? (INCOME.includes(o.cat) ? o.cat : 'Other income') : o.type === 'transfer' ? 'Card payment' : o.cat;
+    const item = { ...n, amount:sign*abs, type:o.type, cat, desc:o.desc || cat, date:o.date, account:o.account };
+    upsert('txns', item);
+    if (t && t.imp && (t.cat !== cat || t.type !== o.type)) { db.rules[C.merchantKey(t.imp) + (t.amount < 0 ? '-' : '+')] = { type:o.type, cat }; touchSettings(); }
+  }, t && (() => remove('txns', t.id)));
+}
+function editBudget(cat) {
+  sheet(cat + ' monthly limit', [{ k:'limit', label:'Limit (£), blank to remove', type:'money', v:pounds(db.budgets[cat]) }], o => {
+    if (P(o.limit) > 0) db.budgets[cat] = P(o.limit); else delete db.budgets[cat];
+    touchSettings();
+  });
+}
+function editLoan(l) {
+  const n = l || { person:'', dir:'lent', amount:0, due:'', note:'', payments:[] };
+  sheet(l ? 'Edit' : 'New lending record', [
+    { k:'person', label:'Person', v:n.person, required:true },
+    { k:'dir', label:'Which way', type:'select', options:[['lent','I lent them money'],['owe','I owe them']], v:n.dir },
+    { k:'amount', label:'Amount (£)', type:'money', v:pounds(n.amount), required:true },
+    { k:'due', label:'Due date (optional)', type:'date', v:n.due },
+    { k:'note', label:'Note', v:n.note }
+  ], o => upsert('loans', { ...n, ...o, amount:Math.abs(P(o.amount)) }), l && (() => remove('loans', l.id)));
+}
+function addPart(list, item, key, title) {
+  sheet(title, [{ k:'amount', label:'Amount (£)', type:'money', required:true }, { k:'date', label:'Date', type:'date', v:today(), required:true }],
+    o => upsert(list, { ...item, [key]:[...(item[key] || []), { id:uid(), date:o.date, amount:P(o.amount) }] }));
+}
+function editGoal(g) {
+  const n = g || { name:'', target:0, date:'', adds:[] };
+  sheet(g ? 'Edit goal' : 'New goal', [
+    { k:'name', label:'Saving for', v:n.name, required:true },
+    { k:'target', label:'Target (£)', type:'money', v:pounds(n.target), required:true },
+    { k:'date', label:'Target date (optional)', type:'date', v:n.date }
+  ], o => upsert('goals', { ...n, ...o, target:P(o.target) }), g && (() => remove('goals', g.id)));
+}
+
+/* ---------- shared pieces ---------- */
+const txnRow = t => `<button class="row" data-act="txn" data-id="${t.id}"><span>${esc(t.desc)}<small>${esc(t.date.split('-').reverse().join('/'))} · ${esc(t.type === 'spend' || t.type === 'income' ? t.cat : (KINDS.find(k => k[0] === t.type) || [,''])[1])} · ${esc(t.account)}</small></span><b class="${t.amount > 0 ? 'good' : ''}">${t.amount > 0 ? '+' : ''}${gbp(t.amount)}</b></button>`;
+const barLine = (label, value, max, text, cls) => `<div class="chart"><div class="top"><span>${esc(label)}</span><b>${text || gbp(value)}</b></div><div class="bar"><i class="${cls || ''}" style="width:${max > 0 ? Math.max(0, Math.min(100, value/max*100)) : 0}%"></i></div></div>`;
+const card = (title, body) => `<section class="card">${title ? `<h2>${esc(title)}</h2>` : ''}${body}</section>`;
+const empty = t => `<p class="muted">${esc(t)}</p>`;
+const button = (act, label, primary, extra) => `<button class="btn ${primary ? 'primary' : ''}" data-act="${act}" ${extra || ''}>${esc(label)}</button>`;
+
+function monthTotals(ym) { return C.totals(db.txns, t => C.inMonth(t, ym)); }
+const savedIn = ym => db.goals.reduce((s, g) => s + (g.adds || []).filter(a => a.date.startsWith(ym)).reduce((x, a) => x + a.amount, 0), 0);
+const outstanding = dir => db.loans.filter(l => l.dir === dir).reduce((s, l) => s + Math.max(0, l.amount - C.paidOn(l)), 0);
+
+/* ---------- screens ---------- */
+const V = {};
+V.home = () => {
+  const t = monthTotals(month), saved = savedIn(month), left = t.income - t.spend - saved;
+  const top = Object.entries(t.cats).sort((a,b) => b[1]-a[1]).slice(0,3);
+  const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
+  return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span><p class="muted">Money in, minus spending and goal savings.</p>${button('txn', '+ Add transaction', true)}`) +
+  `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Spent</span><b>${gbp(t.spend)}</b></a>
+  <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
+  <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
+  card('Taking the most this month', top.length ? top.map(([c, v]) => barLine(c, v, top[0][1])).join('') : empty('Nothing spent yet. Add a transaction or import a statement.')) +
+  `<div class="actions"><a class="row" href="#import">Import a statement ›</a></div>`;
+};
+V.spending = () => {
+  let list = db.txns.filter(t => C.inMonth(t, month)).sort((a,b) => b.date.localeCompare(a.date));
+  const cats = [...new Set(list.map(t => t.cat))].sort();
+  if (catFilter) list = list.filter(t => t.cat === catFilter);
+  if (search) list = list.filter(t => (t.desc + ' ' + t.cat).toLowerCase().includes(search.toLowerCase()));
+  return `<div class="actions">${button('txn', '+ Add', true)}<a class="btn" style="display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--accent)" href="#import">Import</a></div>
+  <div class="grid2"><input id="search" type="search" placeholder="Search" value="${esc(search)}" aria-label="Search"><select id="cat" aria-label="Category"><option value="">All categories</option>${cats.map(c => `<option${c === catFilter ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></div>` +
+  card('', list.length ? list.map(txnRow).join('') : empty('No transactions to show for this month.'));
+};
+V.budgets = () => {
+  const t = monthTotals(month);
+  return card('Monthly limits', CATS.map(c => {
+    const lim = db.budgets[c], used = t.cats[c] || 0;
+    return `<button class="row" data-act="budget" data-id="${esc(c)}"><span style="flex:1">${esc(c)}<small>${lim ? `${gbp(used)} of ${gbp(lim)}` : `${gbp(used)} spent · tap to set a limit`}</small>${lim ? `<span class="bar"><i class="${used > lim ? 'over' : ''}" style="width:${Math.max(0, Math.min(100, used/lim*100))}%"></i></span>` : ''}</span>${lim ? `<b class="${used > lim ? 'bad' : 'good'}">${used > lim ? gbp(used-lim) + ' over' : gbp(lim-used) + ' left'}</b>` : ''}</button>`;
+  }).join(''));
+};
+
+/* salary */
+const actualFor = ym => db.txns.filter(t => t.type === 'income' && t.cat === 'Salary' && C.inMonth(t, ym)).reduce((s, t) => s + t.amount, 0);
+function calcInput() { const k = db.calc; return { ...k, taxMonth:C.taxMonth(k.month) }; }
+function payslip() {
+  const s = calcInput(), a = C.calcMonth(s), b = C.calcMonth(s, true), g = v => gbp(Math.round(v*100));
+  const rows = [['Basic pay','basic'],['Overtime','overtime'],['Out of hours','ooh'],['Gross pay','gross'],['Income tax','tax'],['National Insurance','ni'],['Pension','pension'],['Student loan','loan'],['Expenses','expenses'],['Take-home','net']];
+  return `<p class="muted">Take-home for ${esc(monthName(s.month))}</p><span class="big">${g(b.net)}</span>
+  <table><tr><th></th><th>Normal</th><th>With extras</th></tr>${rows.filter(r => r[1] === 'net' || r[1] === 'basic' || a[r[1]] || b[r[1]]).map(r => `<tr><td>${r[0]}</td><td>${g(a[r[1]])}</td><td>${g(b[r[1]])}</td></tr>`).join('')}</table>
+  <p class="muted">Hourly overtime rate ${g(b.hourly)}.${b.code.invalid ? ' <span class="bad">Tax code not recognised, so 1257L is used.</span>' : ''}${C.taxYear(s.month) !== C.RATES.year ? ` <span class="bad">This month is outside ${C.RATES.year}. Rates may have changed.</span>` : ''}</p>`;
+}
+const LINES = { overtime:{ title:'Overtime', f:[['hours','Hours'],['mult','Paid at']], blank:{hours:'',mult:1.5} }, ooh:{ title:'Out of hours or on-call', f:[['qty','How many'],['rate','Each pays (£)']], blank:{qty:1,rate:''} }, expenses:{ title:'Reimbursed expenses (not taxed)', f:[['label','What for'],['amount','Amount (£)']], blank:{label:'',amount:''} } };
+V.salary = () => {
+  const k = db.calc;
+  const inp = (key, label, type) => `<label class="f">${label}<input data-calc="${key}" type="${type || 'text'}" ${type ? '' : 'inputmode="decimal"'} value="${esc(k[key])}"></label>`;
+  const sel = (key, label, opts, val) => `<label class="f">${label}<select data-calc="${key}">${opts.map(([v,t]) => `<option value="${v}"${String(v) === String(val) ? ' selected' : ''}>${t}</option>`).join('')}</select></label>`;
+  const lines = kind => `<h2>${LINES[kind].title}</h2>${k[kind].map((r, i) => `<div class="line">${LINES[kind].f.map(([key, label]) => key === 'mult'
+      ? `<label class="f">${label}<select data-line="${kind}.${i}.mult">${[1,1.25,1.5,2].map(v => `<option value="${v}"${+r.mult === v ? ' selected' : ''}>${v}×</option>`).join('')}</select></label>`
+      : `<label class="f">${label}<input data-line="${kind}.${i}.${key}" ${key === 'label' ? '' : 'inputmode="decimal"'} value="${esc(r[key])}"></label>`).join('')}<button class="btn" data-act="rmline" data-id="${kind}.${i}" aria-label="Remove">×</button></div>`).join('')}${button('addline', '+ Add', false, `data-id="${kind}"`)}`;
+  const ledger = [...db.salary].sort((a,b) => b.id.localeCompare(a.id));
+  const years = [...new Set(ledger.map(r => C.taxYear(r.id)))];
+  return card('Calculator', `<div class="grid2">${inp('salary','Yearly salary (£)')}${inp('month','Pay month','month')}
+    ${sel('codeSel','Tax code', [...CODES.map(c => [c,c]), ['other','Other']], k.custom ? 'other' : k.code)}${k.custom ? inp('code','Your tax code', 'text') : ''}
+    ${sel('region','Where you pay tax', [['ruk','England, Wales, NI'],['scot','Scotland']], k.region)}${inp('hours','Hours a week')}${inp('rate','Own hourly rate (optional)')}
+    ${inp('pensionPct','Pension %')}${sel('pensionType','Pension type', [['sacrifice','Salary sacrifice'],['netpay','Net pay'],['ras','Relief at source']], k.pensionType)}
+    ${sel('loan','Student loan', [['none','None'],['plan1','Plan 1'],['plan2','Plan 2'],['plan4','Plan 4'],['plan5','Plan 5']], k.loan)}${sel('pg','Postgraduate loan', [['','No'],['1','Yes']], k.pg ? '1' : '')}</div>`) +
+  card('Extras this month', lines('overtime') + lines('ooh') + lines('expenses')) +
+  `<section class="card"><div id="payslip" style="display:contents">${payslip()}</div>${button('savepay', 'Save to salary ledger', true)}</section>` +
+  (years.length ? years.map(y => {
+    const list = ledger.filter(r => C.taxYear(r.id) === y);
+    const total = list.reduce((s, r) => s + (r.actual || actualFor(r.id) || r.expected), 0);
+    return card('Salary ledger ' + y, `<p class="muted">Total ${gbp(total)} (actual where known, otherwise expected)</p>` + list.map(r => {
+      const act = r.actual || actualFor(r.id), diff = act - r.expected;
+      return `<button class="row" data-act="pay" data-id="${r.id}"><span>${esc(monthName(r.id))}<small>Code ${esc(r.code)} · expected ${gbp(r.expected)}${act ? ` · paid ${gbp(act)}` : ''}</small><small>Overtime ${gbp(r.overtime)} · on-call ${gbp(r.ooh)} · expenses ${gbp(r.expenses)}</small><small>Tax ${gbp(r.tax)} · NI ${gbp(r.ni)} · pension ${gbp(r.pension)} · loan ${gbp(r.loan)}</small></span><b class="${act && Math.abs(diff) > 100 ? 'bad' : ''}">${act ? (Math.abs(diff) > 100 ? `Check ${diff > 0 ? '+' : ''}${gbp(diff)}` : 'Matches') : 'No payment yet'}</b></button>`;
+    }).join(''));
+  }).join('') : card('Salary ledger', empty('No months saved yet.')));
+};
+function savePay() {
+  const s = calcInput(), r = C.calcMonth(s, true), p = v => Math.round(v*100);
+  if (!r.basic) return toast('Enter your yearly salary first.');
+  const old = db.salary.find(x => x.id === s.month);
+  upsert('salary', { id:s.month, code:String(s.code).toUpperCase(), basic:p(r.basic), overtime:p(r.overtime), ooh:p(r.ooh), expenses:p(r.expenses), tax:p(r.tax), ni:p(r.ni), pension:p(r.pension), loan:p(r.loan), expected:p(r.net), actual:old ? old.actual : 0 });
+  toast(`${monthName(s.month)} saved.`);
+}
+
+V.lending = () => ['lent','owe'].map(dir => {
+  const list = db.loans.filter(l => l.dir === dir);
+  return card(dir === 'lent' ? `Owed to you: ${gbp(outstanding(dir))}` : `You owe: ${gbp(outstanding(dir))}`, list.length ? list.map(l => {
+    const left = l.amount - C.paidOn(l), late = left > 0 && l.due && l.due < today();
+    return `<div class="chart"><button class="row" data-act="loan" data-id="${l.id}"><span>${esc(l.person)}<small class="${late ? 'bad' : ''}">${left <= 0 ? 'Settled' : `${gbp(C.paidOn(l))} of ${gbp(l.amount)} repaid${l.due ? ' · due ' + l.due.split('-').reverse().join('/') : ''}`}${l.note ? ' · ' + esc(l.note) : ''}</small></span><b>${gbp(Math.max(0,left))}</b></button>${left > 0 ? button('repay', 'Record a repayment', false, `data-id="${l.id}"`) : ''}</div>`;
+  }).join('') : empty('Nothing recorded.'));
+}).join('') + button('loan', '+ New record', true);
+V.goals = () => db.goals.map(g => {
+  const have = (g.adds || []).reduce((s, a) => s + a.amount, 0), need = C.monthlyNeeded(g, today());
+  return card(g.name, barLine('Progress', have, g.target, `${gbp(have)} of ${gbp(g.target)}`) +
+    `<p class="muted">${have >= g.target ? 'Reached.' : need == null ? 'No target date set.' : `Set aside ${gbp(need)} a month to reach it by ${g.date.split('-').reverse().join('/')}.`}</p>
+    <div class="actions">${button('gadd', 'Add money', true, `data-id="${g.id}"`)}${button('goal', 'Edit', false, `data-id="${g.id}"`)}</div>`);
+}).join('') + (db.goals.length ? '' : card('', empty('Set a target, such as an emergency fund or a holiday.'))) + button('goal', '+ New goal', true);
+V.card = () => {
+  const list = db.txns.filter(t => t.account === 'aqua').sort((a,b) => b.date.localeCompare(a.date));
+  return card('Aqua card', `<span class="big">${gbp(C.cardOwed(db))}</span><p class="muted">Still owed: your starting balance, plus purchases, minus payments from the card statement or your bank.</p>${button('opening', 'Set starting balance')}`) +
+  card('Card transactions', list.length ? list.slice(0,200).map(txnRow).join('') : empty('None yet. Import a statement or add one with account "Aqua card".'));
+};
+
+/* charts */
+V.charts = () => {
+  const ty = C.taxYear(month + '-01');
+  const inRange = d => range === 'all' || (range === 'year' ? C.taxYear(d.slice(0,7)) === ty : d.startsWith(month));
+  const t = C.totals(db.txns, x => inRange(x.date));
+  const cats = Object.entries(t.cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]);
+  const months = [-5,-4,-3,-2,-1,0].map(k => C.addMonths(month, k));
+  const series = months.map(m => ({ m, ...monthTotals(m), saved:savedIn(m) }));
+  const max = Math.max(1, ...series.flatMap(s => [s.income, s.spend]));
+  const pay = months.map(m => db.salary.find(r => r.id === m)).filter(Boolean);
+  const payMax = Math.max(1, ...pay.map(r => r.basic + r.overtime + r.ooh + r.expenses));
+  const trendCat = catFilter && CATS.includes(catFilter) ? catFilter : (cats[0] ? cats[0][0] : 'Groceries');
+  const trend = series.map(s => s.cats[trendCat] || 0);
+  const budgets = Object.entries(db.budgets), now = monthTotals(month);
+  const open = db.loans.filter(l => l.amount > C.paidOn(l)), lmax = Math.max(1, ...open.map(l => l.amount - C.paidOn(l)));
+
+  const left = now.income - now.spend;
+  const prev = [-3,-2,-1].map(k => monthTotals(C.addMonths(month, k)));
+  const used = prev.filter(p => p.spend > 0).length;
+  const rising = used ? Object.entries(now.cats).map(([c, v]) => [c, v - prev.reduce((s, p) => s + (p.cats[c] || 0), 0) / used]).filter(x => x[1] > 500).sort((a,b) => b[1]-a[1]).slice(0,3) : [];
+  const top3 = Object.entries(now.cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
+  const rec = C.recurring(db.txns).slice(0,6);
+  const need = db.goals.map(g => [g.name, C.monthlyNeeded(g, today())]).filter(x => x[1] > 0);
+  const li = (a, b) => `<div class="row"><span>${esc(a)}</span><b>${b}</b></div>`;
+
+  return card(`What you could save (${monthName(month)})`, li('Money in minus spending', gbp(left)) +
+      (top3.length ? `<p class="muted">10% off your biggest categories</p>` + top3.map(([c,v]) => li(c, gbp(Math.round(v*.1)))).join('') : '') +
+      (rising.length ? `<p class="muted">Above the recent monthly average</p>` + rising.map(([c,v]) => li(c, '+' + gbp(Math.round(v)))).join('') : '') +
+      (rec.length ? `<p class="muted">Repeat payments (3+ months)</p>` + rec.map(r => li(r.name, gbp(r.amount))).join('') : '') +
+      (need.length ? `<p class="muted">Needed each month for your goals</p>` + need.map(([n,v]) => li(n, gbp(v))).join('') : '') +
+      `<p class="muted">Calculated from your own entries. Not financial advice.</p>`) +
+  card('Where the money goes', cats.length ? cats.map(([c,v]) => barLine(c, v, cats[0][1], `${gbp(v)} · ${Math.round(v / cats.reduce((s,x) => s+x[1],0) * 100)}%`)).join('') : empty('No spending in this period.')) +
+  card('Money in against spending', `<div class="legend"><span><i></i>Money in</span><span><i class="s2"></i>Spending</span></div>` + series.map(s => `<div class="chart"><div class="top"><span>${short(s.m)}</span><b>${gbp(s.income)} / ${gbp(s.spend)}</b></div><div class="bar"><i style="width:${s.income/max*100}%"></i></div><div class="bar"><i class="s2" style="width:${Math.max(0,s.spend)/max*100}%"></i></div></div>`).join('')) +
+  card('Salary by month', pay.length ? `<div class="legend"><span><i></i>Basic</span><span><i class="s2"></i>Overtime</span><span><i class="s3"></i>On-call</span><span><i class="s4"></i>Expenses</span></div>` + pay.map(r => `<div class="chart"><div class="top"><span>${short(r.id)}</span><b>${gbp(r.actual || actualFor(r.id) || r.expected)} take-home</b></div><div class="bar">${[['basic',''],['overtime','s2'],['ooh','s3'],['expenses','s4']].map(([k,c]) => `<i class="${c}" style="width:${r[k]/payMax*100}%"></i>`).join('')}</div></div>`).join('') : empty('Save months in the salary ledger to see them here.')) +
+  card('Category trend', `<select id="cat" aria-label="Category">${CATS.map(c => `<option${c === trendCat ? ' selected' : ''}>${c}</option>`).join('')}</select>` + months.map((m,i) => barLine(short(m), trend[i], Math.max(1,...trend))).join('')) +
+  card(`Budget against actual (${short(month)})`, budgets.length ? budgets.map(([c,l]) => barLine(c, now.cats[c] || 0, l, `${gbp(now.cats[c] || 0)} of ${gbp(l)}`, (now.cats[c] || 0) > l ? 'over' : '')).join('') : empty('Set limits under More, Budgets.')) +
+  card('Goal progress', db.goals.length ? db.goals.map(g => { const h = (g.adds||[]).reduce((s,a) => s+a.amount,0); return barLine(g.name, h, g.target, `${gbp(h)} of ${gbp(g.target)}`); }).join('') : empty('No goals yet.')) +
+  card('Outstanding lending', open.length ? open.map(l => barLine(`${l.person} (${l.dir === 'lent' ? 'owes you' : 'you owe'})`, l.amount - C.paidOn(l), lmax, '', l.dir === 'owe' ? 's2' : '')).join('') : empty('Nothing outstanding.'));
+};
+
+V.more = () => card('', [['budgets','Budgets'],['lending','Lending'],['goals','Savings and goals'],['card','Aqua card'],['import','Import a statement'],['settings','Backup and settings']].map(([h,t]) => `<a class="row" href="#${h}"><span>${t}</span><b>›</b></a>`).join(''));
+
+/* import */
+V.import = () => {
+  if (!pending) return card('Import a statement', `<p class="muted">The file is read on this device. Only date, description and amount are kept. Long numbers are hidden.</p>
+    <label class="f">Which account is it?<select id="acct"><option value="lloyds">Lloyds</option><option value="aqua">Aqua card</option></select></label>
+    <label class="btn primary">Choose CSV file<input id="file" type="file" accept=".csv,text/csv" hidden></label>
+    <p class="muted">Lloyds: sign in to Internet Banking in a desktop browser, open the account, then export transactions as CSV. PDF files are not supported yet.</p>`);
+  const p = pending, cols = p.cols, head = p.rows[0];
+  const pick = (k, label) => `<label class="f">${label}<select data-col="${k}"><option value="-1">None</option>${head.map((h,i) => `<option value="${i}"${cols[k] === i ? ' selected' : ''}>${esc(C.mask(h) || 'Column ' + (i+1))}</option>`).join('')}</select></label>`;
+  const ready = cols.date >= 0 && cols.desc >= 0 && (cols.amount >= 0 || cols.debit >= 0 || cols.credit >= 0);
+  const r = ready ? C.rowsToTxns(p.rows, cols, p.account, db.rules, p.flip) : { txns:[], skipped:0 };
+  r.txns.forEach(t => t.imp = t.desc);
+  const fresh = C.newOnly(db.txns, r.txns); p.fresh = fresh;
+  return card('Check before saving', `<p><b>${fresh.length}</b> new · ${r.txns.length - fresh.length} already saved · ${r.skipped} rows could not be read</p>
+    <details${ready && fresh.length ? '' : ' open'}><summary>Columns</summary><div class="grid2">${pick('date','Date')}${pick('desc','Description')}${pick('debit','Money out')}${pick('credit','Money in')}${pick('amount','Single amount')}</div>
+    <label class="f"><span><input type="checkbox" id="flip"${p.flip ? ' checked' : ''}> Reverse signs (if purchases show as money in)</span></label></details>
+    <div class="actions">${button('cancelimport', 'Cancel')}${fresh.length ? button('doimport', `Save ${fresh.length}`, true) : ''}</div>`) +
+    card('Preview', fresh.length ? fresh.slice(0,50).map(t => `<div class="row"><span>${esc(t.desc)}<small>${t.date.split('-').reverse().join('/')} · ${esc(t.cat)}</small></span><b class="${t.amount > 0 ? 'good' : ''}">${gbp(t.amount)}</b></div>`).join('') + (fresh.length > 50 ? empty(`and ${fresh.length - 50} more`) : '') : empty('Nothing new in this file.'));
+};
+
+/* settings and backup */
+V.settings = () => card('Backup', `<p class="muted">Your data lives only on this device. Export a backup regularly. Add a passphrase to encrypt the file.</p>
+  <label class="f">Passphrase (optional)<input id="pass" type="password" autocomplete="off"></label>
+  <div class="actions">${button('export', 'Export backup', true)}<label class="btn">Import backup<input id="backup" type="file" accept=".json,application/json" hidden></label></div>
+  <p class="muted">Importing merges the file with what is here. A forgotten passphrase cannot be recovered. Google Drive sync comes in a later stage.</p>`) +
+  card('Erase', `<p class="muted">Removes everything from this device.</p><button class="btn danger" data-act="wipe">Erase all data</button>`);
+
+const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function keyFrom(pass, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name:'PBKDF2', salt, iterations:600000, hash:'SHA-256' }, base, { name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
+}
+async function exportBackup() {
+  const pass = $('pass').value; let text = JSON.stringify(db);
+  if (pass) {
+    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv }, await keyFrom(pass, salt), new TextEncoder().encode(text)));
+    text = JSON.stringify({ encrypted:1, salt:b64(salt), iv:b64(iv), data:b64(data) });
+  }
+  const name = `budget-backup-${today()}.json`, file = new File([text], name, { type:'application/json' });
+  if (navigator.canShare && navigator.canShare({ files:[file] }) && /iPhone|iPad|Android/.test(navigator.userAgent)) {
+    try { await navigator.share({ files:[file] }); } catch (e) {}
+    return;
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+async function importBackup(file) {
+  try {
+    let o = JSON.parse(await file.text());
+    if (o.encrypted) {
+      const pass = $('pass').value;
+      if (!pass) return toast('This backup is encrypted. Type the passphrase, then choose the file again.');
+      const plain = await crypto.subtle.decrypt({ name:'AES-GCM', iv:unb64(o.iv) }, await keyFrom(pass, unb64(o.salt)), unb64(o.data));
+      o = JSON.parse(new TextDecoder().decode(plain));
+    }
+    if (o.v !== 1 || !Array.isArray(o.txns)) throw new Error('format');
+    const safe = x => /^[\w-]+$/.test(x.id) && JSON.stringify(x).length < 100000;
+    for (const k of ['txns','salary','loans','goals']) o[k] = (o[k] || []).filter(safe);
+    db = C.merge(db, o); db.calc = Object.assign(blankCalc(), db.calc); save(); render(); toast('Backup merged.');
+  } catch (e) { toast('Could not open that backup. Check the file and passphrase.'); }
+}
+
+/* ---------- events and routing ---------- */
+const TITLES = { home:'Home', spending:'Spending', budgets:'Budgets', salary:'Salary', lending:'Lending', goals:'Savings and goals', card:'Credit card', charts:'Charts', import:'Import', settings:'Backup and settings', more:'More' };
+const route = () => (location.hash.slice(1) in V ? location.hash.slice(1) : 'home');
+function render() {
+  const r = route(), y = scrollY;
+  $('title').textContent = TITLES[r];
+  $('period').innerHTML = ['home','spending','budgets','charts'].includes(r)
+    ? `<input type="month" id="month" value="${month}" aria-label="Month">` + (r === 'charts' ? ` <select id="range" aria-label="Range">${[['month','Month'],['year','Tax year'],['all','All']].map(([v,t]) => `<option value="${v}"${v === range ? ' selected' : ''}>${t}</option>`).join('')}</select>` : '') : '';
+  $('view').innerHTML = V[r]();
+  document.querySelectorAll('#tabs a').forEach(a => {
+    const on = a.hash === '#' + r || (a.hash === '#more' && ['budgets','lending','goals','card','import','settings'].includes(r));
+    if (on) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
+  });
+  scrollTo(0, y);
+}
+addEventListener('hashchange', () => { catFilter = ''; search = ''; render(); scrollTo(0,0); });
+
+const by = (list, id) => db[list].find(x => x.id === id);
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const act = b.dataset.act, id = b.dataset.id;
+  if (act === 'txn') editTxn(id && by('txns', id));
+  else if (act === 'budget') editBudget(id);
+  else if (act === 'loan') editLoan(id && by('loans', id));
+  else if (act === 'repay') addPart('loans', by('loans', id), 'payments', 'Record a repayment');
+  else if (act === 'goal') editGoal(id && by('goals', id));
+  else if (act === 'gadd') addPart('goals', by('goals', id), 'adds', 'Add to goal');
+  else if (act === 'opening') sheet('Card starting balance', [{ k:'amount', label:'Owed before your first recorded transaction (£)', type:'money', v:pounds(db.cardOpening) }], o => { db.cardOpening = P(o.amount); touchSettings(); });
+  else if (act === 'addline') { db.calc[id].push({ ...LINES[id].blank }); touchSettings(); render(); }
+  else if (act === 'rmline') { const [k,i] = id.split('.'); db.calc[k].splice(+i, 1); touchSettings(); render(); }
+  else if (act === 'savepay') { savePay(); render(); }
+  else if (act === 'pay') {
+    const r = db.salary.find(x => x.id === id);
+    sheet(monthName(id), [{ k:'actual', label:'Actually paid (£). Blank uses the imported salary.', type:'money', v:pounds(r.actual) }], o => upsert('salary', { ...r, actual:P(o.actual) }), () => remove('salary', id));
+  }
+  else if (act === 'doimport') {
+    pending.fresh.forEach(t => upsert('txns', { ...t }));
+    const latest = pending.fresh.map(t => t.date).sort().pop();
+    toast(`${pending.fresh.length} transactions saved.`); month = latest.slice(0,7); pending = null; location.hash = 'spending';
+  }
+  else if (act === 'cancelimport') { pending = null; render(); }
+  else if (act === 'export') exportBackup();
+  else if (act === 'wipe') {
+    if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = 'Tap again to erase everything'; return; }
+    localStorage.removeItem(KEY); readOnly = false; db = blank(); render(); toast('All data erased.');
+  }
+});
+document.addEventListener('input', e => {
+  const t = e.target, k = t.dataset.calc, line = t.dataset.line;
+  if (k && k !== 'codeSel' && t.tagName === 'INPUT') {
+    if (k === 'month' && !/^\d{4}-\d\d$/.test(t.value)) return;
+    db.calc[k] = t.value; touchSettings(); $('payslip').innerHTML = payslip();
+  } else if (line) {
+    const [kind,i,key] = line.split('.'); db.calc[kind][+i][key] = t.value; touchSettings(); $('payslip').innerHTML = payslip();
+  } else if (t.id === 'search') {
+    search = t.value; const pos = t.selectionStart; render(); const s = $('search'); s.focus(); try { s.setSelectionRange(pos,pos); } catch (x) {}
+  }
+});
+document.addEventListener('change', e => {
+  const t = e.target, k = t.dataset.calc;
+  if (t.id === 'month') { if (t.value) month = t.value; render(); }
+  else if (t.id === 'range') { range = t.value; render(); }
+  else if (t.id === 'cat') { catFilter = t.value; render(); }
+  else if (k && t.tagName === 'SELECT') {
+    if (k === 'codeSel') { db.calc.custom = t.value === 'other'; if (!db.calc.custom) db.calc.code = t.value; }
+    else db.calc[k] = k === 'pg' ? !!t.value : t.value;
+    touchSettings(); render();
+  }
+  else if (t.dataset.col) { pending.cols[t.dataset.col] = +t.value; render(); }
+  else if (t.id === 'flip') { pending.flip = t.checked; render(); }
+  else if (t.id === 'backup' && t.files[0]) importBackup(t.files[0]);
+  else if (t.id === 'file' && t.files[0]) {
+    const account = $('acct').value;
+    t.files[0].text().then(text => {
+      const rows = C.parseCSV(text);
+      if (rows.length < 2) return toast('That file has no transactions, or is not a CSV.');
+      pending = { rows, account, cols:C.guessColumns(rows[0]), flip:false }; render();
+    });
+  }
+});
+
+render();
+if (readOnly) toast('Saved data could not be read. Export nothing and tell Claude.');
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+})();
