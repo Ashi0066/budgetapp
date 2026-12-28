@@ -122,7 +122,7 @@ const card = (title, body) => `<section class="card">${title ? `<h2>${esc(title)
 const empty = t => `<p class="muted">${esc(t)}</p>`;
 const button = (act, label, primary, extra) => `<button class="btn ${primary ? 'primary' : ''}" data-act="${act}" ${extra || ''}>${esc(label)}</button>`;
 
-function monthTotals(ym) { return C.totals(db.txns, t => C.inMonth(t, ym)); }
+function monthTotals(ym) { return C.monthSummary(db, ym); }
 const savedIn = ym => db.goals.reduce((s, g) => s + (g.adds || []).filter(a => a.date.startsWith(ym)).reduce((x, a) => x + a.amount, 0), 0);
 const outstanding = dir => db.loans.filter(l => l.dir === dir).reduce((s, l) => s + Math.max(0, l.amount - C.paidOn(l)), 0);
 
@@ -132,7 +132,7 @@ V.home = () => {
   const t = monthTotals(month), saved = savedIn(month), left = t.income - t.spend - saved;
   const top = Object.entries(t.cats).sort((a,b) => b[1]-a[1]).slice(0,3);
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
-  return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span><p class="muted">Money in, minus spending and goal savings.</p>${button('txn', '+ Add transaction', true)}`) +
+  return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span><p class="muted">Money in, minus spending and goal savings.${t.fromLedger ? ` Includes ${gbp(t.fromLedger)} salary from your ledger.` : t.income ? '' : ' No pay counted yet: save this month on the Salary screen.'}</p>${button('txn', '+ Add transaction', true)}`) +
   `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Spent</span><b>${gbp(t.spend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +

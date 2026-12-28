@@ -186,6 +186,15 @@ function totals(txns, filter) {
   }
   return { income, spend, cats };
 }
+/* A month's totals. The salary ledger counts as money in until the bank payment is recorded. */
+function monthSummary(d, ym) {
+  const t = totals(d.txns, x => inMonth(x, ym));
+  const rec = (d.salary || []).find(r => r.id === ym);
+  const banked = d.txns.some(x => x.type === 'income' && x.cat === 'Salary' && inMonth(x, ym));
+  t.fromLedger = rec && !banked ? rec.actual || rec.expected : 0;
+  t.income += t.fromLedger;
+  return t;
+}
 function cardOwed(d) {
   const card = d.txns.filter(t => t.account === 'aqua');
   let owed = (d.cardOpening || 0) - card.reduce((s, t) => s + t.amount, 0);
@@ -232,6 +241,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, newOnly, totals, inMonth, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);
