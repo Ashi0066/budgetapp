@@ -14,7 +14,7 @@ const short = ym => new Date(ym + '-02').toLocaleDateString('en-GB', { month:'sh
 const CATS = ['Groceries','Eating out','Transport','Bills','Rent or mortgage','Subscriptions','Shopping','Health','Cash','Family','Holiday','Other'];
 const INCOME = ['Salary','Other income'];
 const CODES = ['884LX','1257L','BR','0T','D0'];
-const blankCalc = () => ({ salary:'', hours:37.5, rate:'', code:'884LX', custom:false, region:'ruk', month:today().slice(0,7), pensionPct:'', pensionType:'sacrifice', loan:'none', pg:false, overtime:[], ooh:[], expenses:[] });
+const blankCalc = () => ({ salary:'', hours:37.5, rate:'', code:'884LX', custom:false, region:'ruk', month:today().slice(0,7), pensionPct:'', pensionType:'sacrifice', loan:'none', pg:false, overtime:[], ooh:[], expenses:[], deductions:[] });
 const blank = () => ({ v:1, txns:[], salary:[], loans:[], goals:[], budgets:{}, rules:{}, cardOpening:0, calc:blankCalc(), del:{}, settingsAt:0 });
 
 let db = blank(), readOnly = false;
@@ -161,12 +161,12 @@ const actualFor = ym => db.txns.filter(t => t.type === 'income' && t.cat === 'Sa
 function calcInput() { const k = db.calc; return { ...k, taxMonth:C.taxMonth(k.month) }; }
 function payslip() {
   const s = calcInput(), a = C.calcMonth(s), b = C.calcMonth(s, true), g = v => gbp(Math.round(v*100));
-  const rows = [['Basic pay','basic'],['Overtime','overtime'],['Out of hours','ooh'],['Gross pay','gross'],['Income tax','tax'],['National Insurance','ni'],['Pension','pension'],['Student loan','loan'],['Expenses','expenses'],['Take-home','net']];
+  const rows = [['Basic pay','basic'],['Overtime','overtime'],['Out of hours','ooh'],['Gross pay','gross'],['Income tax','tax'],['National Insurance','ni'],['Pension','pension'],['Student loan','loan'],['Deductions','deductions'],['Expenses','expenses'],['Take-home','net']];
   return `<p class="muted">Take-home for ${esc(monthName(s.month))}</p><span class="big">${g(b.net)}</span>
   <table><tr><th></th><th>Normal</th><th>With extras</th></tr>${rows.filter(r => r[1] === 'net' || r[1] === 'basic' || a[r[1]] || b[r[1]]).map(r => `<tr><td>${r[0]}</td><td>${g(a[r[1]])}</td><td>${g(b[r[1]])}</td></tr>`).join('')}</table>
   <p class="muted">Hourly overtime rate ${g(b.hourly)}.${b.code.invalid ? ' <span class="bad">Tax code not recognised, so 1257L is used.</span>' : ''}${C.taxYear(s.month) !== C.RATES.year ? ` <span class="bad">This month is outside ${C.RATES.year}. Rates may have changed.</span>` : ''}</p>`;
 }
-const LINES = { overtime:{ title:'Overtime', f:[['hours','Hours'],['mult','Paid at']], blank:{hours:'',mult:1.5} }, ooh:{ title:'Out of hours or on-call', f:[['qty','How many'],['rate','Each pays (£)']], blank:{qty:1,rate:''} }, expenses:{ title:'Reimbursed expenses (not taxed)', f:[['label','What for'],['amount','Amount (£)']], blank:{label:'',amount:''} } };
+const LINES = { overtime:{ title:'Overtime', f:[['hours','Hours'],['mult','Paid at']], blank:{hours:'',mult:1.5} }, ooh:{ title:'Out of hours or on-call', f:[['qty','How many'],['rate','Each pays (£)']], blank:{qty:1,rate:''} }, expenses:{ title:'Reimbursed expenses (not taxed)', f:[['label','What for'],['amount','Amount (£)']], blank:{label:'',amount:''} }, deductions:{ title:'Deductions (taken from your pay)', f:[['label','What for'],['amount','Amount (£)']], blank:{label:'',amount:''} } };
 V.salary = () => {
   const k = db.calc;
   const inp = (key, label, type) => `<label class="f">${label}<input data-calc="${key}" type="${type || 'text'}" ${type ? '' : 'inputmode="decimal"'} value="${esc(k[key])}"></label>`;
@@ -181,14 +181,14 @@ V.salary = () => {
     ${sel('region','Where you pay tax', [['ruk','England, Wales, NI'],['scot','Scotland']], k.region)}${inp('hours','Hours a week')}${inp('rate','Own hourly rate (optional)')}
     ${inp('pensionPct','Pension %')}${sel('pensionType','Pension type', [['sacrifice','Salary sacrifice'],['netpay','Net pay'],['ras','Relief at source']], k.pensionType)}
     ${sel('loan','Student loan', [['none','None'],['plan1','Plan 1'],['plan2','Plan 2'],['plan4','Plan 4'],['plan5','Plan 5']], k.loan)}${sel('pg','Postgraduate loan', [['','No'],['1','Yes']], k.pg ? '1' : '')}</div>`) +
-  card('Extras this month', lines('overtime') + lines('ooh') + lines('expenses')) +
+  card('Extras this month', lines('overtime') + lines('ooh') + lines('expenses') + lines('deductions')) +
   `<section class="card"><div id="payslip" style="display:contents">${payslip()}</div>${button('savepay', 'Save to salary ledger', true)}</section>` +
   (years.length ? years.map(y => {
     const list = ledger.filter(r => C.taxYear(r.id) === y);
     const total = list.reduce((s, r) => s + (r.actual || actualFor(r.id) || r.expected), 0);
     return card('Salary ledger ' + y, `<p class="muted">Total ${gbp(total)} (actual where known, otherwise expected)</p>` + list.map(r => {
       const act = r.actual || actualFor(r.id), diff = act - r.expected;
-      return `<button class="row" data-act="pay" data-id="${r.id}"><span>${esc(monthName(r.id))}<small>Code ${esc(r.code)} · expected ${gbp(r.expected)}${act ? ` · paid ${gbp(act)}` : ''}</small><small>Overtime ${gbp(r.overtime)} · on-call ${gbp(r.ooh)} · expenses ${gbp(r.expenses)}</small><small>Tax ${gbp(r.tax)} · NI ${gbp(r.ni)} · pension ${gbp(r.pension)} · loan ${gbp(r.loan)}</small></span><b class="${act && Math.abs(diff) > 100 ? 'bad' : ''}">${act ? (Math.abs(diff) > 100 ? `Check ${diff > 0 ? '+' : ''}${gbp(diff)}` : 'Matches') : 'No payment yet'}</b></button>`;
+      return `<button class="row" data-act="pay" data-id="${r.id}"><span>${esc(monthName(r.id))}<small>Code ${esc(r.code)} · expected ${gbp(r.expected)}${act ? ` · paid ${gbp(act)}` : ''}</small><small>Overtime ${gbp(r.overtime)} · on-call ${gbp(r.ooh)} · expenses ${gbp(r.expenses)}</small><small>Tax ${gbp(r.tax)} · NI ${gbp(r.ni)} · pension ${gbp(r.pension)} · loan ${gbp(r.loan)} · deductions ${gbp(r.deductions)}</small></span><b class="${act && Math.abs(diff) > 100 ? 'bad' : ''}">${act ? (Math.abs(diff) > 100 ? `Check ${diff > 0 ? '+' : ''}${gbp(diff)}` : 'Matches') : 'No payment yet'}</b></button>`;
     }).join(''));
   }).join('') : card('Salary ledger', empty('No months saved yet.')));
 };
@@ -196,7 +196,7 @@ function savePay() {
   const s = calcInput(), r = C.calcMonth(s, true), p = v => Math.round(v*100);
   if (!r.basic) return toast('Enter your yearly salary first.');
   const old = db.salary.find(x => x.id === s.month);
-  upsert('salary', { id:s.month, code:String(s.code).toUpperCase(), basic:p(r.basic), overtime:p(r.overtime), ooh:p(r.ooh), expenses:p(r.expenses), tax:p(r.tax), ni:p(r.ni), pension:p(r.pension), loan:p(r.loan), expected:p(r.net), actual:old ? old.actual : 0 });
+  upsert('salary', { id:s.month, code:String(s.code).toUpperCase(), basic:p(r.basic), overtime:p(r.overtime), ooh:p(r.ooh), expenses:p(r.expenses), tax:p(r.tax), ni:p(r.ni), pension:p(r.pension), loan:p(r.loan), deductions:p(r.deductions), expected:p(r.net), actual:old ? old.actual : 0 });
   toast(`${monthName(s.month)} saved.`);
 }
 

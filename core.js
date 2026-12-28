@@ -43,6 +43,7 @@ function calcMonth(s, withExtras) {
   const ooh = sum(s.ooh, r => num(r.qty) * num(r.rate));
   const expenses = sum(s.expenses, r => num(r.amount));
   const gross = basic + overtime + ooh;
+  const deductions = sum(s.deductions, r => num(r.amount));   // taken after tax
   const p = num(s.pensionPct) / 100, type = s.pensionType || 'sacrifice';
   const pension = gross * p * (type === 'ras' ? .8 : 1);
   const payOf = g => type === 'ras' ? g : g * (1 - p);      // taxable pay
@@ -65,8 +66,8 @@ function calcMonth(s, withExtras) {
   let loan = 0;
   if (RATES.loan[s.loan]) loan += Math.floor(Math.max(0, niPay - RATES.loan[s.loan]/12) * .09);
   if (s.pg) loan += Math.floor(Math.max(0, niPay - RATES.pgLoan/12) * .06);
-  const net = gross - tax - ni - pension - loan + expenses;
-  return { basic, overtime, ooh, expenses, gross, tax, ni, pension, loan, net, hourly, code };
+  const net = gross - tax - ni - pension - loan - deductions + expenses;
+  return { basic, overtime, ooh, expenses, gross, tax, ni, pension, loan, deductions, net, hourly, code };
 }
 
 /* ---------- dates ---------- */
