@@ -257,6 +257,25 @@ function newOnly(existing, incoming) {
   return incoming.filter(t => { const k = dupKey(t); if (have[k] > 0) { have[k]--; return false; } return true; });
 }
 
+/* For each new row, the saved transaction it is probably the same as, or null.
+   Same account and direction, within £2 and 3 days. Imported entries must also share the name;
+   typed ones have free-text notes, so their wording is ignored. */
+function findSimilar(existing, incoming, fresh) {
+  const exact = {};
+  for (const t of incoming) if (!fresh.includes(t)) exact[dupKey(t)] = (exact[dupKey(t)] || 0) + 1;
+  const free = existing.filter(t => { const k = dupKey(t); if (exact[k] > 0) { exact[k]--; return false; } return true; });
+  const days = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) / 864e5;
+  const sameName = (a, b) => { const x = merchantKey(a), y = merchantKey(b); return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ')); };
+  const pairs = [];
+  fresh.forEach((t, i) => free.forEach(o => {
+    const gap = Math.abs(o.amount - t.amount), apart = days(o.date, t.date);
+    if (o.account === t.account && Math.sign(o.amount) === Math.sign(t.amount) && gap <= 200 && apart <= 3 && (!o.imp || sameName(o.imp, t.desc))) pairs.push({ i, o, gap, apart });
+  }));
+  const out = fresh.map(() => null), used = new Set();
+  for (const p of pairs.sort((a, b) => a.gap - b.gap || a.apart - b.apart)) if (!out[p.i] && !used.has(p.o)) { out[p.i] = p.o; used.add(p.o); }
+  return out;
+}
+
 /* ---------- people: lent and paid back ---------- */
 const BUSINESS = /\b(LTD|LIMITED|PLC|LLP|INC|STORES?|SHOP|BANK|CARD|COUNCIL|PAYMENT|DIRECT|MARKET|SERVICES?|ONLINE|UK|CO|CLUB|GARAGE|CENTRE|AQUA|NEWDAY|PAYPAL|KLARNA|SALARY|PAYROLL|WAGES|TRANSFER|SAVINGS?|FINANCE|INSURANCE|MOTORS|FOODS?)\b/;
 /* A guess: short, only letters, and nothing that looks like a business. */
@@ -444,6 +463,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);

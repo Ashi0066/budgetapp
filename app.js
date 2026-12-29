@@ -400,13 +400,18 @@ V.import = () => {
   }
   r.txns.forEach(t => t.imp = t.desc);
   const fresh = C.newOnly(db.txns, r.txns);
-  const chosen = fresh.filter((t, i) => !p.off[i]); p.fresh = chosen;
+  const same = C.findSimilar(db.txns, r.txns, fresh), matches = same.filter(Boolean).length;
+  const ticked = i => same[i] ? !!p.add[i] : !p.off[i];
+  const chosen = fresh.filter((t, i) => ticked(i)); p.fresh = chosen;
+  // Typed entries that matched take the bank's amount and date; imported ones stay as saved.
+  p.updates = fresh.flatMap((t, i) => same[i] && !p.add[i] && !same[i].imp ? [{ ...same[i], amount:t.amount, date:t.date, imp:t.desc }] : []);
+  const note = (t, o) => !o ? '' : `<small>Same as saved: ${esc(o.desc)} ${gbp(Math.abs(o.amount))} on ${o.date.split('-').reverse().join('/')} · ${p.add[fresh.indexOf(t)] ? '<strong>saving both</strong>' : o.imp ? 'kept as one' : 'kept as one, using the statement amount'}</small>`;
   const total = sign => gbp(chosen.reduce((s, t) => Math.sign(t.amount) === sign ? s + Math.abs(t.amount) : s, 0));
-  return card('Check before saving', `<p><b>${fresh.length}</b> new · ${r.txns.length - fresh.length} already saved · ${r.skipped} rows could not be read</p>
+  return card('Check before saving', `<p><b>${fresh.length - matches}</b> new · ${r.txns.length - fresh.length + matches} already saved · ${r.skipped} rows could not be read</p>
     <p class="muted">Ticked: money in ${total(1)}, money out ${total(-1)}. Compare with your statement.</p>${fresh.length ? '' : '<p class="bad">No transactions found. A scanned or photographed PDF cannot be read.</p>'}
     ${columns}<label class="f"><span><input type="checkbox" id="flip"${p.flip ? ' checked' : ''}> Reverse signs (if purchases show as money in)</span></label>
-    <div class="actions">${button('cancelimport', 'Cancel')}${chosen.length ? button('doimport', `Save ${chosen.length}`, true) : ''}</div>`) +
-    card('Transactions found', fresh.length ? fresh.map((t, i) => `<label class="row"><input type="checkbox" data-pick="${i}"${p.off[i] ? '' : ' checked'}><span style="flex:1">${esc(t.desc)}<small>${t.date.split('-').reverse().join('/')} · ${esc(t.cat)}${t.unsure ? ' · <span class="bad">check in or out</span>' : ''}</small></span><b class="${t.amount > 0 ? 'good' : ''}">${t.amount > 0 ? '+' : ''}${gbp(t.amount)}</b></label>`).join('') : empty('Nothing new in this file.'));
+    <div class="actions">${button('cancelimport', 'Cancel')}${chosen.length || p.updates.length ? button('doimport', chosen.length ? `Save ${chosen.length}` : 'Save', true) : ''}</div>`) +
+    card('Transactions found', (matches ? `<p class="muted">${matches} ${matches === 1 ? 'looks' : 'look'} like something already saved, so ${matches === 1 ? 'it is' : 'they are'} left unticked. Tick to keep both.</p>` : '') + (fresh.length ? fresh.map((t, i) => `<label class="row"><input type="checkbox" data-pick="${i}"${ticked(i) ? ' checked' : ''}${same[i] ? ' data-same="1"' : ''}><span style="flex:1">${esc(t.desc)}<small>${t.date.split('-').reverse().join('/')} · ${esc(t.cat)}${t.unsure ? ' · <span class="bad">check in or out</span>' : ''}</small>${note(t, same[i])}</span><b class="${t.amount > 0 ? 'good' : ''}">${t.amount > 0 ? '+' : ''}${gbp(t.amount)}</b></label>`).join('') : empty('Nothing new in this file.')));
 };
 
 /* settings and backup */
@@ -515,8 +520,9 @@ document.addEventListener('click', e => {
   }
   else if (act === 'doimport') {
     pending.fresh.forEach(t => { const { unsure, ...item } = t; upsert('txns', item); });
-    const latest = pending.fresh.map(t => t.date).sort().pop();
-    toast(`${pending.fresh.length} transactions saved.`); month = latest.slice(0,7); pending = null; location.hash = 'spending'; review();
+    pending.updates.forEach(t => { upsert('txns', t); relink(t, true); });
+    const latest = [...pending.fresh, ...pending.updates].map(t => t.date).sort().pop();
+    toast(`${pending.fresh.length} transactions saved${pending.updates.length ? `, ${pending.updates.length} updated` : ''}.`); month = latest.slice(0,7); pending = null; location.hash = 'spending'; review();
   }
   else if (act === 'review') review();
   else if (act === 'cancelimport') { pending = null; render(); }
@@ -549,20 +555,20 @@ document.addEventListener('change', e => {
     touchSettings(); render();
   }
   else if (t.dataset.col) { pending.cols[t.dataset.col] = +t.value; render(); }
-  else if (t.id === 'flip') { pending.flip = t.checked; pending.off = {}; render(); }
-  else if (t.dataset.pick) { pending.off[t.dataset.pick] = !t.checked; render(); }
+  else if (t.id === 'flip') { pending.flip = t.checked; pending.off = {}; pending.add = {}; render(); }
+  else if (t.dataset.pick) { if (t.dataset.same) pending.add[t.dataset.pick] = t.checked; else pending.off[t.dataset.pick] = !t.checked; render(); }
   else if (t.id === 'backup' && t.files[0]) importBackup(t.files[0]);
   else if (t.id === 'file' && t.files[0]) {
     const account = $('acct').value;
     const file = t.files[0];
     if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
       toast('Reading the PDF…');
-      readPdf(file).then(lines => { pending = { lines, account, flip:false, off:{} }; render(); })
+      readPdf(file).then(lines => { pending = { lines, account, flip:false, off:{}, add:{} }; render(); })
         .catch(e => toast(e && e.name === 'PasswordException' ? 'This PDF has a password. Save an unlocked copy first.' : 'Could not read that PDF.'));
     } else file.text().then(text => {
       const rows = C.parseCSV(text);
       if (rows.length < 2) return toast('That file has no transactions, or is not a CSV.');
-      pending = { rows, account, cols:C.guessColumns(rows[0]), flip:false, off:{} }; render();
+      pending = { rows, account, cols:C.guessColumns(rows[0]), flip:false, off:{}, add:{} }; render();
     });
   }
 });
