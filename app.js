@@ -66,7 +66,7 @@ function sheet(title, fields, onSave, onDelete) {
 }
 
 /* ---------- editors ---------- */
-const KINDS = [['spend','Spending'],['income','Money in'],['transfer','Transfer or card payment'],['lending','Lent, borrowed or repaid'],['saving','Moved to savings']];
+const KINDS = [['spend','Spending'],['income','Money in'],['transfer','Card payment'],['lending','Lent, borrowed or repaid'],['saving','Moved to savings']];
 function editTxn(t) {
   const n = t || { date:today(), desc:'', amount:0, account:'lloyds', type:'spend', cat:'Groceries' };
   sheet(t ? 'Edit transaction' : 'Add transaction', [
@@ -129,10 +129,11 @@ const outstanding = dir => db.loans.filter(l => l.dir === dir).reduce((s, l) => 
 /* ---------- screens ---------- */
 const V = {};
 V.home = () => {
-  const t = monthTotals(month), saved = savedIn(month), left = t.income - t.spend - saved;
+  const t = monthTotals(month), saved = savedIn(month), left = t.cashLeft - saved;
+  const sum = (label, v) => `<div class="row"><span>${label}</span><b>${v}</b></div>`;
   const top = Object.entries(t.cats).sort((a,b) => b[1]-a[1]).slice(0,3);
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
-  return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span><p class="muted">Money in, minus spending and goal savings.${t.fromLedger ? ` Includes ${gbp(t.fromLedger)} salary from your ledger.` : t.income ? '' : ' No pay counted yet: save this month on the Salary screen.'}</p>${button('txn', '+ Add transaction', true)}`) +
+  return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Money in', gbp(t.income))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
   `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Spent</span><b>${gbp(t.spend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
@@ -215,7 +216,7 @@ V.goals = () => db.goals.map(g => {
 }).join('') + (db.goals.length ? '' : card('', empty('Set a target, such as an emergency fund or a holiday.'))) + button('goal', '+ New goal', true);
 V.card = () => {
   const list = db.txns.filter(t => t.account === 'aqua').sort((a,b) => b.date.localeCompare(a.date));
-  return card('Aqua card', `<span class="big">${gbp(C.cardOwed(db))}</span><p class="muted">Still owed: your starting balance, plus purchases, minus payments from the card statement or your bank.</p>${button('opening', 'Set starting balance')}`) +
+  return card('Aqua card', `<span class="big">${gbp(C.cardOwed(db))}</span><p class="muted">Still owed: your starting balance, plus purchases, minus payments from the card statement or your bank.</p><div class="actions">${button('cardpay', 'Record a card payment', true)}${button('opening', 'Set starting balance')}</div>`) +
   card('Card transactions', list.length ? list.slice(0,200).map(txnRow).join('') : empty('None yet. Import a statement or add one with account "Aqua card".'));
 };
 
@@ -351,6 +352,8 @@ document.addEventListener('click', e => {
   else if (act === 'repay') addPart('loans', by('loans', id), 'payments', 'Record a repayment');
   else if (act === 'goal') editGoal(id && by('goals', id));
   else if (act === 'gadd') addPart('goals', by('goals', id), 'adds', 'Add to goal');
+  else if (act === 'cardpay') sheet('Card payment from your bank', [{ k:'amount', label:'Amount (£)', type:'money', required:true }, { k:'date', label:'Date', type:'date', v:today(), required:true }],
+    o => upsert('txns', { date:o.date, amount:-Math.abs(P(o.amount)), account:'lloyds', type:'transfer', cat:'Card payment', desc:'Aqua card payment' }));
   else if (act === 'opening') sheet('Card starting balance', [{ k:'amount', label:'Owed before your first recorded transaction (£)', type:'money', v:pounds(db.cardOpening) }], o => { db.cardOpening = P(o.amount); touchSettings(); });
   else if (act === 'addline') { db.calc[id].push({ ...LINES[id].blank }); touchSettings(); render(); }
   else if (act === 'rmline') { const [k,i] = id.split('.'); db.calc[k].splice(+i, 1); touchSettings(); render(); }

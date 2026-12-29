@@ -193,7 +193,35 @@ function monthSummary(d, ym) {
   const banked = d.txns.some(x => x.type === 'income' && x.cat === 'Salary' && inMonth(x, ym));
   t.fromLedger = rec && !banked ? rec.actual || rec.expected : 0;
   t.income += t.fromLedger;
+  /* Cash view: what actually left your bank or pocket this month. */
+  const own = d.txns.filter(x => inMonth(x, ym));
+  t.cashSpend = own.reduce((s, x) => x.type === 'spend' && x.account !== 'aqua' ? s - x.amount : s, 0);
+  t.cardPaid = cardPayments(d.txns).filter(x => x.date.startsWith(ym)).reduce((s, x) => s + x.amount, 0);
+  const repaid = (d.loans || []).filter(l => l.dir === 'owe').flatMap(l => l.payments || []);
+  const unmatched = [...repaid];
+  let otherOut = 0; t.lendingIn = 0;
+  for (const x of d.txns) {
+    if (x.type !== 'lending') continue;
+    if (x.amount > 0) { if (inMonth(x, ym)) t.lendingIn += x.amount; continue; }
+    const i = unmatched.findIndex(p => p.amount === -x.amount && near(p.date, x.date));
+    if (i >= 0) unmatched.splice(i, 1); else if (inMonth(x, ym)) otherOut -= x.amount;
+  }
+  t.debtPaid = otherOut + repaid.filter(p => p.date.startsWith(ym)).reduce((s, p) => s + p.amount, 0);
+  t.cashLeft = t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid;
   return t;
+}
+const near = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) <= 5 * 864e5;
+/* Card payments from either statement; one seen on both counts once. */
+function cardPayments(txns) {
+  const onCard = txns.filter(t => t.account === 'aqua' && t.type === 'transfer' && t.amount > 0);
+  const out = [];
+  for (const t of txns) {
+    if (t.account === 'aqua' || t.type !== 'transfer' || t.cat !== 'Card payment' || t.amount >= 0) continue;
+    const i = onCard.findIndex(c => c.amount === -t.amount && near(c.date, t.date));
+    if (i >= 0) onCard.splice(i, 1);
+    out.push({ date:t.date, amount:-t.amount });
+  }
+  return out.concat(onCard.map(c => ({ date:c.date, amount:c.amount })));
 }
 function cardOwed(d) {
   const card = d.txns.filter(t => t.account === 'aqua');
