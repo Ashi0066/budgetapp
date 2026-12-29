@@ -156,9 +156,31 @@ function fromPayer(desc, amount, account, rules) {
   const payer = String((rules && rules.payer) || '').toUpperCase();
   return !!payer && amount > 0 && account !== 'aqua' && String(desc).toUpperCase().includes(payer);
 }
-/* Pay that lands in the first week belongs to the month before; otherwise to the month it arrives. */
-const payMonth = t => Number(t.date.slice(8,10)) <= 7 ? addMonths(t.date.slice(0,7), -1) : t.date.slice(0,7);
+/* Pay arriving in the second half of a month is next month's salary, paid early. */
+const payMonth = t => Number(t.date.slice(8,10)) >= 15 ? addMonths(t.date.slice(0,7), 1) : t.date.slice(0,7);
 const isSalary = t => t.type === 'income' && t.cat === 'Salary';
+/* A budget month starts the day its salary arrives. Without one, it starts on the 1st. */
+function periodStarts(d) {
+  const best = {};
+  for (const t of d.txns) if (isSalary(t)) { const m = payMonth(t); if (!best[m] || t.amount > best[m].amount) best[m] = t; }
+  return Object.fromEntries(Object.entries(best).map(([m, t]) => [m, t.date]));
+}
+function periodOf(starts, date) {
+  const month = date.slice(0,7), next = addMonths(month, 1);
+  if (starts[next] && date >= starts[next]) return next;
+  return !starts[month] || date >= starts[month] ? month : addMonths(month, -1);
+}
+const payerName = desc => nameFrom(desc).toUpperCase().split(/ (?:LTD|LIMITED|PLC|LLP)\b/)[0];
+/* Who has paid money in, largest payment first, for choosing the salary payer once. */
+function payerChoices(d) {
+  const by = {};
+  for (const t of d.txns) {
+    if (t.amount <= 0 || t.account === 'aqua' || t.mark) continue;
+    const name = payerName(t.imp || t.desc);
+    if (name.length >= 3 && (!by[name] || t.amount > by[name].amount)) by[name] = { name, amount:t.amount, date:t.date };
+  }
+  return Object.values(by).sort((a, b) => b.amount - a.amount).slice(0, 6);
+}
 /* Turns CSV rows into clean transactions. Only date, description and amount are read. */
 function rowsToTxns(rows, cols, account, rules, flip) {
   const out = [], bad = [];
@@ -392,31 +414,32 @@ function totals(txns, filter) {
 }
 /* A month's totals. The salary ledger counts as money in until the bank payment is recorded. */
 function monthSummary(d, ym) {
-  const t = totals(d.txns, x => inMonth(x, ym));
+  const starts = periodStarts(d), of = date => periodOf(starts, date), here = x => of(x.date) === ym;
+  const t = totals(d.txns, here);
   const rec = (d.salary || []).find(r => r.id === ym);
   const paid = d.txns.filter(x => isSalary(x) && payMonth(x) === ym);
-  t.otherIn = t.income - d.txns.filter(x => isSalary(x) && inMonth(x, ym)).reduce((s, x) => s + x.amount, 0);
+  t.otherIn = t.income - d.txns.filter(x => isSalary(x) && here(x)).reduce((s, x) => s + x.amount, 0);
   t.fromLedger = rec && !paid.length ? rec.actual || rec.expected : 0;
   t.salary = paid.reduce((s, x) => s + x.amount, 0) + t.fromLedger;
   t.income = t.otherIn + t.salary;
   /* Cash view: what actually left your bank or pocket this month. */
-  const own = d.txns.filter(x => inMonth(x, ym));
+  const own = d.txns.filter(here);
   t.cashSpend = own.reduce((s, x) => x.type === 'spend' && x.account !== 'aqua' ? s - x.amount : s, 0);
   t.familySent = own.reduce((s, x) => x.type === 'spend' && x.cat === 'Family' && x.account !== 'aqua' ? s - x.amount : s, 0);
-  t.cardPaid = cardPayments(d.txns).filter(x => x.date.startsWith(ym)).reduce((s, x) => s + x.amount, 0);
+  t.cardPaid = cardPayments(d.txns).filter(x => of(x.date) === ym).reduce((s, x) => s + x.amount, 0);
   const linked = new Set(d.txns.filter(x => x.mark).map(x => 'tx-' + x.id));
   const repaid = (d.loans || []).filter(l => l.dir === 'owe').flatMap(l => l.payments || []).filter(p => !linked.has(p.id));
   const unmatched = [...repaid];
   let otherOut = 0; t.lendingIn = 0; t.lentOut = 0;
   for (const x of d.txns) {
     if (x.type !== 'lending') continue;
-    if (x.amount > 0) { if (inMonth(x, ym)) t.lendingIn += x.amount; continue; }
-    if (x.mark && x.mark.kind === 'lent') { if (inMonth(x, ym)) t.lentOut -= x.amount; continue; }
-    if (x.mark) { if (inMonth(x, ym)) otherOut -= x.amount; continue; }
+    if (x.amount > 0) { if (here(x)) t.lendingIn += x.amount; continue; }
+    if (x.mark && x.mark.kind === 'lent') { if (here(x)) t.lentOut -= x.amount; continue; }
+    if (x.mark) { if (here(x)) otherOut -= x.amount; continue; }
     const i = unmatched.findIndex(p => p.amount === -x.amount && near(p.date, x.date));
-    if (i >= 0) unmatched.splice(i, 1); else if (inMonth(x, ym)) otherOut -= x.amount;
+    if (i >= 0) unmatched.splice(i, 1); else if (here(x)) otherOut -= x.amount;
   }
-  t.debtPaid = otherOut + repaid.filter(p => p.date.startsWith(ym)).reduce((s, p) => s + p.amount, 0);
+  t.debtPaid = otherOut + repaid.filter(p => of(p.date) === ym).reduce((s, p) => s + p.amount, 0);
   t.cashLeft = t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid - t.lentOut;
   return t;
 }
@@ -479,6 +502,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, isRemittance, fromPayer, payMonth, isSalary, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, periodStarts, periodOf, payerName, payerChoices, isRemittance, fromPayer, payMonth, isSalary, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);
