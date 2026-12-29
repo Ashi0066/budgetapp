@@ -167,6 +167,88 @@ function rowsToTxns(rows, cols, account, rules, flip) {
   }
   return { txns: out, skipped: bad.length };
 }
+/* ---------- PDF statements ---------- */
+/* lines: [[{x, w, str}]] in reading order. Only lines that start with a date and carry an amount are kept. */
+const DATE_RE = /^(\d{1,2}[\/.]\d{1,2}[\/.](?:\d{4}|\d{2})|\d{4}-\d\d-\d\d|\d{1,2}(?:st|nd|rd|th)?[ -]?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:[ -](?:20\d\d|\d\d(?![.,\d]|\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))))?)(?![a-z0-9])/i;
+const MONEY_RE = /(?<![\d.,])([-+−]\s?)?£?\s?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d\d(\s?(?:CR|DR)\b|-(?!\d))?(?![\d%])/gi;
+function statementDate(text) {
+  let best = null;
+  const re = /\b(\d{1,2})(?:st|nd|rd|th)?[ -](jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[ -](20\d\d)\b|\b(\d{1,2})\/(\d{1,2})\/(20\d\d)\b/gi;
+  for (const m of text.matchAll(re)) {
+    const d = m[1] ? parseDate(`${m[1]} ${m[2]} ${m[3]}`) : parseDate(`${m[4]}/${m[5]}/${m[6]}`);
+    if (d && (!best || d > best)) best = d;
+  }
+  return best;
+}
+function lineDate(raw, ref) {
+  let s = raw.replace(/(\d)(st|nd|rd|th)/i, '$1').replace('.', m => /[a-z]/i.test(raw) ? '' : m)
+    .replace(/^(\d{1,2})[ -]?([a-z]{3})[a-z]*/i, '$1 $2').replace(/-/g, m => /^\d{4}-/.test(raw) ? m : ' ');
+  if (/^\d{1,2} [a-z]{3}$/i.test(s)) {
+    let d = parseDate(`${s} ${ref.slice(0,4)}`);
+    if (d && Date.parse(d) - Date.parse(ref) > 45 * 864e5) d = parseDate(`${s} ${ref.slice(0,4) - 1}`);
+    return d;
+  }
+  return parseDate(s);
+}
+function findColumns(line) {
+  let text = ''; const at = [];
+  for (const it of line) { at.push([text.length, it.x]); text += it.str + ' '; }
+  const xAt = i => at.filter(a => a[0] <= i).pop()[1];
+  const find = re => { const m = text.match(re); return m ? xAt(m.index) : null; };
+  const cols = { in: find(/money in|paid in|\bcredits?\b|deposits?\b/i), out: find(/money out|paid out|\bdebits?\b|withdrawals?\b|withdrawn/i), bal: find(/balance/i), amt: find(/\bamount\b/i) };
+  return cols.in != null && cols.out != null ? cols : null;
+}
+function pdfToTxns(lines, account, rules, today) {
+  const all = lines.map(l => l.map(i => i.str).join(' ')).join('\n');
+  const ref = statementDate(all) || today;
+  const out = []; let cols = null, prevBal = null, skipped = 0;
+  for (const line of lines) {
+    const found = findColumns(line);
+    if (found) { cols = found; continue; }
+    const items = line.filter(i => !/^blank\.?$/i.test(i.str.trim()));
+    let text = ''; const spans = [];
+    for (const it of items) { const s = it.str.trim(); if (!s) continue; spans.push({ from:text.length, to:text.length + s.length, x:it.x, w:it.w }); text += s + ' '; }
+    text = text.trim();
+    const opening = /(brought|carried) forward|(opening|closing|start|end|previous|new) balance|balance (on|at) /i.test(text);
+    const dm = text.match(DATE_RE);
+    const money = [...text.matchAll(MONEY_RE)].map(m => {
+      const end = m.index + m[0].length, sp = spans.find(s => end > s.from && end <= s.to) || spans[spans.length - 1];
+      const right = sp.x + sp.w * (end - sp.from) / Math.max(1, sp.to - sp.from);
+      const cr = /CR$/i.test(m[0]), neg = /^[-−]|-$|DR$/i.test(m[0].trim());
+      return { index:m.index, right, cr, neg, pence:Math.abs(parsePence(m[0].replace(/[−-]|\+|DR$|CR$|\s/gi, ''))) };
+    });
+    if (opening) { if (money.length) prevBal = money[money.length - 1].pence * (money[money.length - 1].neg ? -1 : 1); continue; }
+    if (!dm) continue;
+    const date = lineDate(dm[1], ref);
+    if (!date || !money.length) continue;
+    let amount = null, bal = null, sure = true;
+    if (cols) {
+      const order = Object.entries(cols).filter(c => c[1] != null).sort((a,b) => a[1] - b[1]);
+      for (const m of money) {
+        const col = order.filter(c => c[1] <= m.right).pop();
+        const name = col ? col[0] : null;
+        if (name === 'bal') bal = m.pence * (m.neg ? -1 : 1);
+        else if (name === 'in') amount = m.pence;
+        else if (name === 'out') amount = -m.pence;
+      }
+    }
+    if (amount == null) {
+      const m = money.length > 1 ? money[money.length - 2] : money[0];
+      if (money.length > 1) { const b = money[money.length - 1]; bal = b.pence * (b.neg ? -1 : 1); }
+      if (account === 'aqua') amount = m.cr || m.neg ? m.pence : -m.pence;
+      else if (bal != null && prevBal != null && Math.abs(bal - prevBal) === m.pence) amount = bal - prevBal;
+      else { amount = m.cr || /\b(BGC|FPI|DEP|salary|refund|credit from)\b/i.test(text) ? m.pence : -m.pence; sure = !!(m.cr || m.neg); }
+    }
+    if (bal != null) prevBal = bal;
+    let desc = text.slice(dm[0].length, money[0].index).trim();
+    for (let next; (next = desc.match(DATE_RE)); ) desc = desc.slice(next[0].length).trim();
+    desc = mask(desc.replace(/[£|]+/g, ' ').replace(/\s+(DEB|DD|BGC|FPI|FPO|SO|CPT|TFR|BP)\s*$/, '')) || 'No description';
+    if (!amount) { skipped++; continue; }
+    out.push({ date, desc, amount, account, unsure:!sure, ...classify(desc, amount, account, rules) });
+  }
+  return { txns: out, skipped };
+}
+
 /* Drops rows already saved, while keeping genuine repeats within one file. */
 const dupKey = t => [t.account, t.date, t.amount, t.imp || t.desc].join('|');
 function newOnly(existing, incoming) {
@@ -269,6 +351,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);

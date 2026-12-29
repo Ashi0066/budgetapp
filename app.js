@@ -273,19 +273,29 @@ V.more = () => card('', [['budgets','Budgets'],['lending','Lending'],['goals','S
 V.import = () => {
   if (!pending) return card('Import a statement', `<p class="muted">The file is read on this device. Only date, description and amount are kept. Long numbers are hidden.</p>
     <label class="f">Which account is it?<select id="acct"><option value="lloyds">Lloyds</option><option value="aqua">Aqua card</option></select></label>
-    <label class="btn primary">Choose CSV file<input id="file" type="file" accept=".csv,text/csv" hidden></label>
-    <p class="muted">Lloyds: sign in to Internet Banking in a desktop browser, open the account, then export transactions as CSV. PDF files are not supported yet.</p>`);
-  const p = pending, cols = p.cols, head = p.rows[0];
-  const pick = (k, label) => `<label class="f">${label}<select data-col="${k}"><option value="-1">None</option>${head.map((h,i) => `<option value="${i}"${cols[k] === i ? ' selected' : ''}>${esc(C.mask(h) || 'Column ' + (i+1))}</option>`).join('')}</select></label>`;
-  const ready = cols.date >= 0 && cols.desc >= 0 && (cols.amount >= 0 || cols.debit >= 0 || cols.credit >= 0);
-  const r = ready ? C.rowsToTxns(p.rows, cols, p.account, db.rules, p.flip) : { txns:[], skipped:0 };
+    <label class="btn primary">Choose PDF or CSV<input id="file" type="file" accept=".pdf,.csv,application/pdf,text/csv" hidden></label>
+    <p class="muted">Lloyds: sign in to Internet Banking in a desktop browser, open the account, then export transactions as CSV. PDF statements from any bank also work if they contain real text, not a scan. Always check the preview.</p>`);
+  const p = pending, isPdf = !!p.lines;
+  let r, columns = '';
+  if (isPdf) {
+    r = C.pdfToTxns(p.lines, p.account, db.rules, today());
+    if (p.flip) r.txns.forEach(t => Object.assign(t, { amount:-t.amount }, C.classify(t.desc, -t.amount, t.account, db.rules)));
+  } else {
+    const cols = p.cols, head = p.rows[0];
+    const pick = (k, label) => `<label class="f">${label}<select data-col="${k}"><option value="-1">None</option>${head.map((h,i) => `<option value="${i}"${cols[k] === i ? ' selected' : ''}>${esc(C.mask(h) || 'Column ' + (i+1))}</option>`).join('')}</select></label>`;
+    const ready = cols.date >= 0 && cols.desc >= 0 && (cols.amount >= 0 || cols.debit >= 0 || cols.credit >= 0);
+    r = ready ? C.rowsToTxns(p.rows, cols, p.account, db.rules, p.flip) : { txns:[], skipped:0 };
+    columns = `<details${ready && r.txns.length ? '' : ' open'}><summary>Columns</summary><div class="grid2">${pick('date','Date')}${pick('desc','Description')}${pick('debit','Money out')}${pick('credit','Money in')}${pick('amount','Single amount')}</div></details>`;
+  }
   r.txns.forEach(t => t.imp = t.desc);
-  const fresh = C.newOnly(db.txns, r.txns); p.fresh = fresh;
+  const fresh = C.newOnly(db.txns, r.txns);
+  const chosen = fresh.filter((t, i) => !p.off[i]); p.fresh = chosen;
+  const total = sign => gbp(chosen.reduce((s, t) => Math.sign(t.amount) === sign ? s + Math.abs(t.amount) : s, 0));
   return card('Check before saving', `<p><b>${fresh.length}</b> new · ${r.txns.length - fresh.length} already saved · ${r.skipped} rows could not be read</p>
-    <details${ready && fresh.length ? '' : ' open'}><summary>Columns</summary><div class="grid2">${pick('date','Date')}${pick('desc','Description')}${pick('debit','Money out')}${pick('credit','Money in')}${pick('amount','Single amount')}</div>
-    <label class="f"><span><input type="checkbox" id="flip"${p.flip ? ' checked' : ''}> Reverse signs (if purchases show as money in)</span></label></details>
-    <div class="actions">${button('cancelimport', 'Cancel')}${fresh.length ? button('doimport', `Save ${fresh.length}`, true) : ''}</div>`) +
-    card('Preview', fresh.length ? fresh.slice(0,50).map(t => `<div class="row"><span>${esc(t.desc)}<small>${t.date.split('-').reverse().join('/')} · ${esc(t.cat)}</small></span><b class="${t.amount > 0 ? 'good' : ''}">${gbp(t.amount)}</b></div>`).join('') + (fresh.length > 50 ? empty(`and ${fresh.length - 50} more`) : '') : empty('Nothing new in this file.'));
+    <p class="muted">Ticked: money in ${total(1)}, money out ${total(-1)}. Compare with your statement.</p>${fresh.length ? '' : '<p class="bad">No transactions found. A scanned or photographed PDF cannot be read.</p>'}
+    ${columns}<label class="f"><span><input type="checkbox" id="flip"${p.flip ? ' checked' : ''}> Reverse signs (if purchases show as money in)</span></label>
+    <div class="actions">${button('cancelimport', 'Cancel')}${chosen.length ? button('doimport', `Save ${chosen.length}`, true) : ''}</div>`) +
+    card('Transactions found', fresh.length ? fresh.map((t, i) => `<label class="row"><input type="checkbox" data-pick="${i}"${p.off[i] ? '' : ' checked'}><span style="flex:1">${esc(t.desc)}<small>${t.date.split('-').reverse().join('/')} · ${esc(t.cat)}${t.unsure ? ' · <span class="bad">check in or out</span>' : ''}</small></span><b class="${t.amount > 0 ? 'good' : ''}">${t.amount > 0 ? '+' : ''}${gbp(t.amount)}</b></label>`).join('') : empty('Nothing new in this file.'));
 };
 
 /* settings and backup */
@@ -332,6 +342,25 @@ async function importBackup(file) {
   } catch (e) { toast('Could not open that backup. Check the file and passphrase.'); }
 }
 
+/* Text and positions from each page, grouped into lines. Everything stays on this device. */
+async function readPdf(file) {
+  const pdfjs = await import('./pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.mjs';
+  const task = pdfjs.getDocument({ data:new Uint8Array(await file.arrayBuffer()), isEvalSupported:false });
+  const doc = await task.promise, lines = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const page = await doc.getPage(n), content = await page.getTextContent();
+    const items = content.items.filter(i => i.str && i.str.trim()).map(i => ({ x:i.transform[4], y:i.transform[5], w:i.width, str:i.str }));
+    items.sort((a,b) => b.y - a.y || a.x - b.x);
+    let row = [], y = null;
+    const flush = () => { if (row.length) lines.push(row.sort((a,b) => a.x - b.x)); row = []; };
+    for (const it of items) { if (y === null || Math.abs(it.y - y) > 3) { flush(); y = it.y; } row.push(it); }
+    flush();
+  }
+  await task.destroy();
+  return lines;
+}
+
 /* ---------- events and routing ---------- */
 const TITLES = { home:'Home', spending:'Spending', budgets:'Budgets', salary:'Salary', lending:'Lending', goals:'Savings and goals', card:'Credit card', charts:'Charts', import:'Import', settings:'Backup and settings', more:'More' };
 const route = () => (location.hash.slice(1) in V ? location.hash.slice(1) : 'home');
@@ -370,7 +399,7 @@ document.addEventListener('click', e => {
     sheet(monthName(id), [{ k:'actual', label:'Actually paid (£). Blank uses the imported salary.', type:'money', v:pounds(r.actual) }], o => upsert('salary', { ...r, actual:P(o.actual) }), () => remove('salary', id));
   }
   else if (act === 'doimport') {
-    pending.fresh.forEach(t => upsert('txns', { ...t }));
+    pending.fresh.forEach(t => { const { unsure, ...item } = t; upsert('txns', item); });
     const latest = pending.fresh.map(t => t.date).sort().pop();
     toast(`${pending.fresh.length} transactions saved.`); month = latest.slice(0,7); pending = null; location.hash = 'spending';
   }
@@ -403,14 +432,20 @@ document.addEventListener('change', e => {
     touchSettings(); render();
   }
   else if (t.dataset.col) { pending.cols[t.dataset.col] = +t.value; render(); }
-  else if (t.id === 'flip') { pending.flip = t.checked; render(); }
+  else if (t.id === 'flip') { pending.flip = t.checked; pending.off = {}; render(); }
+  else if (t.dataset.pick) { pending.off[t.dataset.pick] = !t.checked; render(); }
   else if (t.id === 'backup' && t.files[0]) importBackup(t.files[0]);
   else if (t.id === 'file' && t.files[0]) {
     const account = $('acct').value;
-    t.files[0].text().then(text => {
+    const file = t.files[0];
+    if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+      toast('Reading the PDF…');
+      readPdf(file).then(lines => { pending = { lines, account, flip:false, off:{} }; render(); })
+        .catch(e => toast(e && e.name === 'PasswordException' ? 'This PDF has a password. Save an unlocked copy first.' : 'Could not read that PDF.'));
+    } else file.text().then(text => {
       const rows = C.parseCSV(text);
       if (rows.length < 2) return toast('That file has no transactions, or is not a CSV.');
-      pending = { rows, account, cols:C.guessColumns(rows[0]), flip:false }; render();
+      pending = { rows, account, cols:C.guessColumns(rows[0]), flip:false, off:{} }; render();
     });
   }
 });
