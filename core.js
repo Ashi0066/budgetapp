@@ -430,16 +430,33 @@ function monthSummary(d, ym) {
   const linked = new Set(d.txns.filter(x => x.mark).map(x => 'tx-' + x.id));
   const repaid = (d.loans || []).filter(l => l.dir === 'owe').flatMap(l => l.payments || []).filter(p => !linked.has(p.id));
   const unmatched = [...repaid];
-  let otherOut = 0; t.lendingIn = 0; t.lentOut = 0;
+  let otherOut = 0; t.lendingIn = 0; t.lentOut = 0; const others = [];
   for (const x of d.txns) {
     if (x.type !== 'lending') continue;
     if (x.amount > 0) { if (here(x)) t.lendingIn += x.amount; continue; }
     if (x.mark && x.mark.kind === 'lent') { if (here(x)) t.lentOut -= x.amount; continue; }
-    if (x.mark) { if (here(x)) otherOut -= x.amount; continue; }
+    if (x.mark) { if (here(x)) { otherOut -= x.amount; others.push(x); } continue; }
     const i = unmatched.findIndex(p => p.amount === -x.amount && near(p.date, x.date));
-    if (i >= 0) unmatched.splice(i, 1); else if (here(x)) otherOut -= x.amount;
+    if (i >= 0) unmatched.splice(i, 1); else if (here(x)) { otherOut -= x.amount; others.push(x); }
   }
   t.debtPaid = otherOut + repaid.filter(p => of(p.date) === ym).reduce((s, p) => s + p.amount, 0);
+  /* The entries behind each line, so any figure can be checked. */
+  const entry = x => ({ id:x.id, date:x.date, amount:Math.abs(x.amount), label:x.desc });
+  const mine = d.txns.filter(here), bank = mine.filter(x => x.type === 'spend' && x.account !== 'aqua');
+  t.lines = {
+    salary: t.fromLedger ? [{ date:ym + '-01', amount:t.fromLedger, label:'From your salary ledger', ledger:true }] : paid.map(entry),
+    otherIn: mine.filter(x => x.type === 'income' && !isSalary(x)).map(entry),
+    lendingIn: mine.filter(x => x.type === 'lending' && x.amount > 0).map(entry),
+    cashSpend: bank.filter(x => x.cat !== 'Family').map(entry),
+    familySent: bank.filter(x => x.cat === 'Family').map(entry),
+    cardPaid: cardPayments(d.txns).filter(x => of(x.date) === ym).map(x => ({ id:x.id, date:x.date, amount:x.amount, label:x.desc })),
+    debtPaid: others.map(entry).concat((d.loans || []).filter(l => l.dir === 'owe').flatMap(l => (l.payments || []).filter(p => !linked.has(p.id) && of(p.date) === ym)
+      .map(p => ({ loan:l.id, id:p.id, date:p.date, amount:p.amount, label:l.person, typed:true })))),
+    lentOut: mine.filter(x => x.type === 'lending' && x.amount < 0 && x.mark && x.mark.kind === 'lent').map(entry)
+  };
+  /* The same money going out twice: typed in as a repayment and also in the bank list, or two identical rows. */
+  const out = ['cashSpend','familySent','cardPaid','debtPaid','lentOut'].flatMap(k => t.lines[k]);
+  for (const e of out) e.twice = out.some(o => o !== e && o.amount === e.amount && (((o.typed || e.typed) && near(o.date, e.date)) || (o.date === e.date && o.label === e.label)));
   t.cashLeft = t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid - t.lentOut;
   return t;
 }
@@ -452,9 +469,9 @@ function cardPayments(txns) {
     if (t.account === 'aqua' || t.type !== 'transfer' || t.cat !== 'Card payment' || t.amount >= 0) continue;
     const i = onCard.findIndex(c => c.amount === -t.amount && near(c.date, t.date));
     if (i >= 0) onCard.splice(i, 1);
-    out.push({ date:t.date, amount:-t.amount });
+    out.push({ date:t.date, amount:-t.amount, id:t.id, desc:t.desc });
   }
-  return out.concat(onCard.map(c => ({ date:c.date, amount:c.amount })));
+  return out.concat(onCard.map(c => ({ date:c.date, amount:c.amount, id:c.id, desc:c.desc })));
 }
 function cardOwed(d) {
   const card = d.txns.filter(t => t.account === 'aqua');

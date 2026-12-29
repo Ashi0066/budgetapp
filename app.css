@@ -51,3 +51,4 @@ dialog form{display:flex;flex-direction:column;gap:12px}
 #period #show{flex:1 0 100%}
 #period:has(#show){flex-basis:100%}
 .row>span a{color:var(--accent);text-decoration:none}
+summary.row{list-style:none}summary.row::-webkit-details-marker{display:none}details[data-line-key]{border-top:1px solid var(--line)}details[data-line-key][open]>.row:not(summary){padding-left:12px;font-size:14px}
