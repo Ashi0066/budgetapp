@@ -140,7 +140,7 @@ V.home = () => {
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
   card('Taking the most: bank and cash', top.length ? top.map(([c, v]) => barLine(c, v, top[0][1])).join('') : empty('Nothing spent from bank or cash yet.')) +
   card('Taking the most: credit card', cardTop.length ? cardTop.map(([c, v]) => barLine(c, v, cardTop[0][1], '', 's2')).join('') : empty('Nothing spent on the card this month.')) +
-  `<div class="actions"><a class="row" href="#import">Import a statement ›</a></div>`;
+  `<div><a class="row" href="#months"><span>All monthly totals</span><b>›</b></a><a class="row" href="#import"><span>Import a statement</span><b>›</b></a></div>`;
 };
 V.spending = () => {
   let list = db.txns.filter(t => C.inMonth(t, month)).sort((a,b) => b.date.localeCompare(a.date));
@@ -267,7 +267,16 @@ V.charts = () => {
   card('Outstanding lending', open.length ? open.map(l => barLine(`${l.person} (${l.dir === 'lent' ? 'owes you' : 'you owe'})`, l.amount - C.paidOn(l), lmax, '', l.dir === 'owe' ? 's2' : '')).join('') : empty('Nothing outstanding.'));
 };
 
-V.more = () => card('', [['budgets','Budgets'],['lending','Lending'],['goals','Savings and goals'],['card','Aqua card'],['import','Import a statement'],['settings','Backup and settings']].map(([h,t]) => `<a class="row" href="#${h}"><span>${t}</span><b>›</b></a>`).join(''));
+V.months = () => {
+  const all = [...db.txns.map(t => t.date), ...db.salary.map(r => r.id), ...db.loans.flatMap(l => (l.payments || []).map(p => p.date)), ...db.goals.flatMap(g => (g.adds || []).map(x => x.date))];
+  const list = [...new Set(all.map(d => d.slice(0,7)))].sort().reverse();
+  const line = (label, v) => `<tr><td>${label}</td><td>${v}</td></tr>`;
+  return list.length ? list.map(m => {
+    const t = monthTotals(m), saved = savedIn(m), left = t.cashLeft - saved;
+    return card(monthName(m), `<table>${line('Money in', gbp(t.income))}${t.lendingIn ? line('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${line('Bank and cash spending', gbp(t.cashSpend))}${line('Card payments', gbp(t.cardPaid))}${line('Debts paid back', gbp(t.debtPaid))}${line('Goal savings', gbp(saved))}<tr><th>Left</th><th class="${left < 0 ? 'bad' : 'good'}">${gbp(left)}</th></tr>${line('Spent on credit card', gbp(t.spend - t.cashSpend))}</table>${button('openmonth', 'Open ' + short(m), false, `data-id="${m}"`)}`);
+  }).join('') : card('', empty('No months yet. Add a transaction, import a statement or save your salary.'));
+};
+V.more = () => card('', [['months','Monthly totals'],['budgets','Budgets'],['lending','Lending'],['goals','Savings and goals'],['card','Aqua card'],['import','Import a statement'],['settings','Backup and settings']].map(([h,t]) => `<a class="row" href="#${h}"><span>${t}</span><b>›</b></a>`).join(''));
 
 /* import */
 V.import = () => {
@@ -362,16 +371,16 @@ async function readPdf(file) {
 }
 
 /* ---------- events and routing ---------- */
-const TITLES = { home:'Home', spending:'Spending', budgets:'Budgets', salary:'Salary', lending:'Lending', goals:'Savings and goals', card:'Credit card', charts:'Charts', import:'Import', settings:'Backup and settings', more:'More' };
+const TITLES = { months:'Monthly totals', home:'Home', spending:'Spending', budgets:'Budgets', salary:'Salary', lending:'Lending', goals:'Savings and goals', card:'Credit card', charts:'Charts', import:'Import', settings:'Backup and settings', more:'More' };
 const route = () => (location.hash.slice(1) in V ? location.hash.slice(1) : 'home');
 function render() {
   const r = route(), y = scrollY;
   $('title').textContent = TITLES[r];
   $('period').innerHTML = ['home','spending','budgets','charts'].includes(r)
-    ? `<input type="month" id="month" value="${month}" aria-label="Month">` + (r === 'charts' ? ` <select id="range" aria-label="Range">${[['month','Month'],['year','Tax year'],['all','All']].map(([v,t]) => `<option value="${v}"${v === range ? ' selected' : ''}>${t}</option>`).join('')}</select>` : '') : '';
+    ? `<button class="btn step" data-act="step" data-id="-1" aria-label="Previous month">‹</button><input type="month" id="month" value="${month}" aria-label="Month"><button class="btn step" data-act="step" data-id="1" aria-label="Next month">›</button>` + (r === 'charts' ? ` <select id="range" aria-label="Range">${[['month','Month'],['year','Tax year'],['all','All']].map(([v,t]) => `<option value="${v}"${v === range ? ' selected' : ''}>${t}</option>`).join('')}</select>` : '') : '';
   $('view').innerHTML = V[r]();
   document.querySelectorAll('#tabs a').forEach(a => {
-    const on = a.hash === '#' + r || (a.hash === '#more' && ['budgets','lending','goals','card','import','settings'].includes(r));
+    const on = a.hash === '#' + r || (a.hash === '#more' && ['months','budgets','lending','goals','card','import','settings'].includes(r));
     if (on) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
   });
   scrollTo(0, y);
@@ -382,7 +391,9 @@ const by = (list, id) => db[list].find(x => x.id === id);
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const act = b.dataset.act, id = b.dataset.id;
-  if (act === 'txn') editTxn(id && by('txns', id));
+  if (act === 'step') { month = C.addMonths(month, +id); render(); }
+  else if (act === 'openmonth') { month = id; location.hash = 'home'; }
+  else if (act === 'txn') editTxn(id && by('txns', id));
   else if (act === 'budget') editBudget(id);
   else if (act === 'loan') editLoan(id && by('loans', id));
   else if (act === 'repay') addPart('loans', by('loans', id), 'payments', 'Record a repayment');
