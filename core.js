@@ -145,6 +145,8 @@ function classify(desc, amount, account, rules) {
   const up = String(desc).toUpperCase(), r = rules && rules[merchantKey(desc) + (amount < 0 ? '-' : '+')];
   if (fromPayer(desc, amount, account, rules)) return { type:'income', cat:'Salary' };
   if (r) return { ...r };
+  // Money moved from the card to the bank is borrowed, not earned.
+  if ((account === 'lloyds' && amount > 0 && /AQUA|NEWDAY/.test(up)) || (account === 'aqua' && amount < 0 && /MONEY TRANSFER/.test(up))) return { type:'cardcash', cat:'From credit card' };
   if (account === 'lloyds' && amount < 0 && /AQUA|NEWDAY/.test(up)) return { type:'transfer', cat:'Card payment' };
   if (account === 'aqua' && amount > 0 && /PAYMENT|DIRECT DEBIT|THANK YOU/.test(up)) return { type:'transfer', cat:'Card payment' };
   if (amount > 0 && account === 'lloyds') return { type:'income', cat: /SALARY|PAYROLL|WAGES/.test(up) ? 'Salary' : 'Other income' };
@@ -175,7 +177,7 @@ const payerName = desc => nameFrom(desc).toUpperCase().split(/ (?:LTD|LIMITED|PL
 function payerChoices(d) {
   const by = {};
   for (const t of d.txns) {
-    if (t.amount <= 0 || t.account === 'aqua' || t.mark) continue;
+    if (t.amount <= 0 || t.account === 'aqua' || t.mark || t.type === 'cardcash') continue;
     const name = payerName(t.imp || t.desc);
     if (name.length >= 3 && (!by[name] || t.amount > by[name].amount)) by[name] = { name, amount:t.amount, date:t.date };
   }
@@ -457,7 +459,10 @@ function monthSummary(d, ym) {
   /* The same money going out twice: typed in as a repayment and also in the bank list, or two identical rows. */
   const out = ['cashSpend','familySent','cardPaid','debtPaid','lentOut'].flatMap(k => t.lines[k]);
   for (const e of out) e.twice = out.some(o => o !== e && o.amount === e.amount && (((o.typed || e.typed) && near(o.date, e.date)) || (o.date === e.date && o.label === e.label)));
-  t.cashLeft = t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid - t.lentOut;
+  const moved = cardCash(d.txns).filter(x => of(x.date) === ym);
+  t.fromCard = moved.reduce((s, x) => s + x.amount, 0);
+  t.lines.fromCard = moved.map(x => ({ id:x.id, date:x.date, amount:x.amount, label:x.desc }));
+  t.cashLeft = t.fromCard + t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid - t.lentOut;
   return t;
 }
 const near = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) <= 5 * 864e5;
@@ -473,6 +478,16 @@ function cardPayments(txns) {
   }
   return out.concat(onCard.map(c => ({ date:c.date, amount:c.amount, id:c.id, desc:c.desc })));
 }
+/* Card money transfers from either statement; one seen on both counts once. */
+function cardCash(txns) {
+  const onCard = txns.filter(t => t.account === 'aqua' && t.type === 'cardcash');
+  const bank = txns.filter(t => t.account !== 'aqua' && t.type === 'cardcash').map(t => {
+    const i = onCard.findIndex(c => -c.amount === t.amount && near(c.date, t.date));
+    if (i >= 0) onCard.splice(i, 1);
+    return { id:t.id, date:t.date, amount:t.amount, desc:t.desc, onStatement:i >= 0 };
+  });
+  return bank.concat(onCard.map(c => ({ id:c.id, date:c.date, amount:-c.amount, desc:c.desc, onStatement:true })));
+}
 function cardOwed(d) {
   const card = d.txns.filter(t => t.account === 'aqua');
   let owed = (d.cardOpening || 0) - card.reduce((s, t) => s + t.amount, 0);
@@ -483,6 +498,7 @@ function cardOwed(d) {
     const i = onCard.findIndex(c => c.amount === -t.amount && Math.abs(Date.parse(c.date) - Date.parse(t.date)) <= 5 * 864e5);
     if (i >= 0) onCard.splice(i, 1); else owed += t.amount;
   }
+  for (const c of cardCash(d.txns)) if (!c.onStatement) owed += c.amount;
   return owed;
 }
 const paidOn = l => (l.payments || []).reduce((s, p) => s + p.amount, 0);

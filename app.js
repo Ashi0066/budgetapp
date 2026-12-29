@@ -85,7 +85,7 @@ function sheet(title, fields, onSave, onDelete, extra) {
 }
 
 /* ---------- editors ---------- */
-const KINDS = [['spend','Spending'],['income','Money in'],['transfer','Card payment'],['lending','Lent, borrowed or repaid'],['saving','Moved to savings']];
+const KINDS = [['spend','Spending'],['income','Money in'],['transfer','Card payment'],['cardcash','Money from credit card'],['lending','Lent, borrowed or repaid'],['saving','Moved to savings']];
 function editTxn(t) {
   const n = t || { date:today(), desc:'', amount:0, account:'lloyds', type:'spend', cat:'Groceries' };
   const person = !t || t.mark || t.isPerson || (t.account !== 'aqua' && (known(t.desc) || C.isRemittance(t.imp || t.desc) || C.looksLikePerson(t.desc, !!t.imp)));
@@ -115,8 +115,8 @@ function editTxn(t) {
     }
     const type = mark ? (mark.kind === 'sent' ? 'spend' : 'lending') : o.type === 'lending' && n.mark ? (n.amount > 0 ? 'income' : 'spend') : o.type;
     const sign = mark ? (['lent','paidback','sent'].includes(o.mark) ? -1 : 1)
-      : type === 'income' ? 1 : type === 'spend' ? (n.type === 'spend' && n.amount > 0 ? 1 : -1) : o.dir === 'in' ? 1 : -1;
-    const cat = mark && mark.kind === 'sent' ? 'Family' : type === 'income' ? (INCOME.includes(o.cat) ? o.cat : 'Other income') : type === 'transfer' ? 'Card payment' : o.cat;
+      : type === 'cardcash' ? (o.account === 'aqua' ? -1 : 1) : type === 'income' ? 1 : type === 'spend' ? (n.type === 'spend' && n.amount > 0 ? 1 : -1) : o.dir === 'in' ? 1 : -1;
+    const cat = mark && mark.kind === 'sent' ? 'Family' : type === 'income' ? (INCOME.includes(o.cat) ? o.cat : 'Other income') : type === 'transfer' ? 'Card payment' : type === 'cardcash' ? 'From credit card' : o.cat;
     const item = { ...n, id:n.id || uid(), amount:sign*abs, type, cat, desc:o.desc || (mark ? mark.person : cat), date:o.date, account:o.account };
     if (mark) item.mark = mark; else delete item.mark;
     upsert('txns', item);
@@ -256,7 +256,7 @@ V.home = () => {
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
   const waiting = C.toReview(db).length;
   const askPayer = !db.rules.payer && db.txns.some(x => x.type === 'income');
-  return (askPayer ? card('', `<p>Tell the app who pays you, so their payments count as salary.</p>${button('payer', 'Set salary payer', true)}`) : '') + (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(label)}${view === 'month' && starts[month] ? ` · counted from payday, ${starts[month].split('-').reverse().join('/')}` : ''}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Salary', gbp(t.salary), 'salary')}${sum('Other money in', gbp(t.otherIn), 'otherIn')}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn), 'lendingIn') : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend - t.familySent), 'cashSpend')}${sum('Sent to family', '−' + gbp(t.familySent), 'familySent')}${sum('Card payments', '−' + gbp(t.cardPaid), 'cardPaid')}${sum('Debts paid back', '−' + gbp(t.debtPaid), 'debtPaid')}${sum('Lent to people', '−' + gbp(t.lentOut), 'lentOut')}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Tap a line to see what is in it. Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
+  return (askPayer ? card('', `<p>Tell the app who pays you, so their payments count as salary.</p>${button('payer', 'Set salary payer', true)}`) : '') + (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(label)}${view === 'month' && starts[month] ? ` · counted from payday, ${starts[month].split('-').reverse().join('/')}` : ''}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Salary', gbp(t.salary), 'salary')}${sum('Other money in', gbp(t.otherIn), 'otherIn')}${t.fromCard ? sum('From credit card', gbp(t.fromCard), 'fromCard') : ''}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn), 'lendingIn') : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend - t.familySent), 'cashSpend')}${sum('Sent to family', '−' + gbp(t.familySent), 'familySent')}${sum('Card payments', '−' + gbp(t.cardPaid), 'cardPaid')}${sum('Debts paid back', '−' + gbp(t.debtPaid), 'debtPaid')}${sum('Lent to people', '−' + gbp(t.lentOut), 'lentOut')}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Tap a line to see what is in it. Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
   `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Bank and cash spent</span><b>${gbp(t.cashSpend - t.familySent)}</b></a><a href="#family"><span class="muted">Sent to family</span><b>${gbp(t.familySent)}</b></a><a href="#card"><span class="muted">Spent on credit card</span><b>${gbp(t.spend - t.cashSpend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
@@ -360,7 +360,7 @@ V.goals = () => db.goals.map(g => {
 }).join('') + (db.goals.length ? '' : card('', empty('Set a target, such as an emergency fund or a holiday.'))) + button('goal', '+ New goal', true);
 V.card = () => {
   const list = db.txns.filter(t => t.account === 'aqua').sort((a,b) => b.date.localeCompare(a.date));
-  return card('Aqua card', `<span class="big">${gbp(C.cardOwed(db))}</span><p class="muted">Still owed: your starting balance, plus purchases, minus payments from the card statement or your bank.</p><div class="actions">${button('cardpay', 'Record a card payment', true)}${button('opening', 'Set starting balance')}</div>`) +
+  return card('Aqua card', `<span class="big">${gbp(C.cardOwed(db))}</span><p class="muted">Still owed: your starting balance, plus purchases, minus payments from the card statement or your bank.</p><div class="actions">${button('cardpay', 'Record a card payment', true)}${button('cardcash', 'Money from card to bank')}${button('opening', 'Set starting balance')}</div>`) +
   card('Card transactions', list.length ? list.slice(0,200).map(txnRow).join('') : empty('None yet. Import a statement or add one with account "Aqua card".'));
 };
 
@@ -414,8 +414,8 @@ const allMonths = () => [...new Set([...[...db.txns.map(t => t.date), ...db.loan
 const n = p => (p || 0) / 100;
 const byDate = list => [...list].sort((a,b) => a.date.localeCompare(b.date));
 const REPORTS = {
-  months:['Monthly totals', () => [['Month','Money in','Borrowed or paid back to you','Bank and cash spending','Sent to family','Card payments','Debts paid back','Lent to people','Goal savings','Left','Spent on credit card'],
-    ...allMonths().map(m => { const t = monthTotals(m), s = savedIn(m); return [m, n(t.income), n(t.lendingIn), n(t.cashSpend - t.familySent), n(t.familySent), n(t.cardPaid), n(t.debtPaid), n(t.lentOut), n(s), n(t.cashLeft - s), n(t.spend - t.cashSpend)]; })]],
+  months:['Monthly totals', () => [['Month','Money in','From credit card','Borrowed or paid back to you','Bank and cash spending','Sent to family','Card payments','Debts paid back','Lent to people','Goal savings','Left','Spent on credit card'],
+    ...allMonths().map(m => { const t = monthTotals(m), s = savedIn(m); return [m, n(t.income), n(t.fromCard), n(t.lendingIn), n(t.cashSpend - t.familySent), n(t.familySent), n(t.cardPaid), n(t.debtPaid), n(t.lentOut), n(s), n(t.cashLeft - s), n(t.spend - t.cashSpend)]; })]],
   txns:['Transactions', () => [['Date','Description','Amount','Kind','Category','Account','Person','Marked as','Group'],
     ...byDate(db.txns).map(t => [t.date, t.desc, n(t.amount), (KINDS.find(k => k[0] === t.type) || [,t.type])[1], t.cat, t.account, t.mark ? t.mark.person : '', t.mark ? MARKS[t.mark.kind].replace(':','') : '', t.mark ? groupOf(t.mark.person) : ''])]],
   salary:['Salary ledger', () => [['Month','Tax code','Basic','Overtime','On-call','Expenses','Tax','National Insurance','Pension','Student loan','Deductions','Expected take-home','Actually paid'],
@@ -439,7 +439,7 @@ V.months = () => {
   const line = (label, v) => `<tr><td>${label}</td><td>${v}</td></tr>`;
   return list.length ? list.map(m => {
     const t = monthTotals(m), saved = savedIn(m), left = t.cashLeft - saved;
-    return card(monthName(m), `<table>${line('Money in', gbp(t.income))}${t.lendingIn ? line('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${line('Bank and cash spending', gbp(t.cashSpend - t.familySent))}${line('Sent to family', gbp(t.familySent))}${line('Card payments', gbp(t.cardPaid))}${line('Debts paid back', gbp(t.debtPaid))}${line('Lent to people', gbp(t.lentOut))}${line('Goal savings', gbp(saved))}<tr><th>Left</th><th class="${left < 0 ? 'bad' : 'good'}">${gbp(left)}</th></tr>${line('Spent on credit card', gbp(t.spend - t.cashSpend))}</table>${button('openmonth', 'Open ' + short(m), false, `data-id="${m}"`)}`);
+    return card(monthName(m), `<table>${line('Money in', gbp(t.income))}${t.fromCard ? line('From credit card', gbp(t.fromCard)) : ''}${t.lendingIn ? line('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${line('Bank and cash spending', gbp(t.cashSpend - t.familySent))}${line('Sent to family', gbp(t.familySent))}${line('Card payments', gbp(t.cardPaid))}${line('Debts paid back', gbp(t.debtPaid))}${line('Lent to people', gbp(t.lentOut))}${line('Goal savings', gbp(saved))}<tr><th>Left</th><th class="${left < 0 ? 'bad' : 'good'}">${gbp(left)}</th></tr>${line('Spent on credit card', gbp(t.spend - t.cashSpend))}</table>${button('openmonth', 'Open ' + short(m), false, `data-id="${m}"`)}`);
   }).join('') : card('', empty('No months yet. Add a transaction, import a statement or save your salary.'));
 };
 V.more = () => card('', [['months','Monthly totals'],['budgets','Budgets'],['family','Family'],['lending','Lending'],['goals','Savings and goals'],['card','Aqua card'],['import','Import a statement'],['export','Export to CSV'],['settings','Backup and settings']].map(([h,t]) => `<a class="row" href="#${h}"><span>${t}</span><b>›</b></a>`).join(''));
@@ -573,6 +573,8 @@ document.addEventListener('click', e => {
   else if (act === 'repay') addPart('loans', by('loans', id), 'payments', 'Record a repayment');
   else if (act === 'goal') editGoal(id && by('goals', id));
   else if (act === 'gadd') addPart('goals', by('goals', id), 'adds', 'Add to goal');
+  else if (act === 'cardcash') sheet('Money from your card to your bank', [{ k:'amount', label:'Amount (£)', type:'money', required:true }, { k:'date', label:'Date', type:'date', v:today(), required:true }],
+    o => upsert('txns', { date:o.date, amount:Math.abs(P(o.amount)), account:'lloyds', type:'cardcash', cat:'From credit card', desc:'Money from Aqua card' }));
   else if (act === 'cardpay') sheet('Card payment from your bank', [{ k:'amount', label:'Amount (£)', type:'money', required:true }, { k:'date', label:'Date', type:'date', v:today(), required:true }],
     o => upsert('txns', { date:o.date, amount:-Math.abs(P(o.amount)), account:'lloyds', type:'transfer', cat:'Card payment', desc:'Aqua card payment' }));
   else if (act === 'opening') sheet('Card starting balance', [{ k:'amount', label:'Owed before your first recorded transaction (£)', type:'money', v:pounds(db.cardOpening) }], o => { db.cardOpening = P(o.amount); touchSettings(); });
