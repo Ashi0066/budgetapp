@@ -46,8 +46,10 @@ const MARKS = { lent:'Lent to', paidback:'Paid back to', gotback:'Paid you back:
 const known = name => db.loans.some(l => l.person.trim().toLowerCase() === String(name).trim().toLowerCase());
 const GROUPS = ['Personal','Family'];
 const personKey = name => 'p:' + String(name).trim().toLowerCase();
-const groupOf = name => db.people[personKey(name)] || 'Personal';
-function setGroup(name, group) { if (group === groupOf(name)) return; db.people[personKey(name)] = group; touchSettings(); }
+const groupOf = name => C.guessGroup(db.people, name);
+const groupChoices = [['','Automatic'], ...GROUPS];
+const savedGroup = name => db.people[personKey(name)] || '';
+function setGroup(name, group) { if (!group || group === savedGroup(name)) return; db.people[personKey(name)] = group; touchSettings(); }
 function relink(txn, on) {
   const r = C.linkMark(db.loans, txn, on);
   r.removed.forEach(id => remove('loans', id));
@@ -90,7 +92,7 @@ function editTxn(t) {
     : [['','Not marked'],['lent','Lent'],['paidback','Paid back'],['gotback','They paid me back'],['borrowed','I borrowed this from them']];
   const markFields = person ? [{ k:'mark', label:'Money between you and a person', type:'select', options:marks, v:n.mark ? n.mark.kind : '' },
     { k:'person', label:"Person's name", v:n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '' },
-    { k:'group', label:'Group', type:'select', options:GROUPS, v:groupOf(n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '') }] : [];
+    { k:'group', label:'Group', type:'select', options:groupChoices, v:savedGroup(n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '') }] : [];
   sheet(t ? 'Edit transaction' : 'Add transaction', [
     { k:'amount', label:'Amount (£)', type:'money', v:pounds(Math.abs(n.amount)), required:true },
     ...markFields,
@@ -131,7 +133,7 @@ function editLoan(l) {
   const n = l || { person:'', dir:'lent', amount:0, due:'', note:'', payments:[] };
   sheet(l ? 'Edit' : 'New lending record', [
     { k:'person', label:'Person', v:n.person, required:true },
-    { k:'group', label:'Group', type:'select', options:GROUPS, v:groupOf(n.person) },
+    { k:'group', label:'Group', type:'select', options:groupChoices, v:savedGroup(n.person) },
     { k:'dir', label:'Which way', type:'select', options:[['lent','I lent them money'],['owe','I owe them']], v:n.dir },
     { k:'amount', label:'Amount (£)', type:'money', v:pounds(n.amount), required:true },
     { k:'due', label:'Due date (optional)', type:'date', v:n.due },
@@ -149,6 +151,36 @@ function editGoal(g) {
     { k:'target', label:'Target (£)', type:'money', v:pounds(n.target), required:true },
     { k:'date', label:'Target date (optional)', type:'date', v:n.date }
   ], o => upsert('goals', { ...n, ...o, target:P(o.target) }), g && (() => remove('goals', g.id)));
+}
+
+/* ---------- ask about payments to people ---------- */
+const ANSWERS = { out:[['lent','I lent this'],['paidback','I paid them back']], in:[['gotback','They paid me back'],['borrowed','I borrowed this']] };
+function review() {
+  const d = $('sheet'), queue = C.toReview(db), t = queue[0];
+  if (!t) { if (d.open) d.close(); return; }
+  const name = C.personFor(db, t), out = t.amount < 0, likely = C.suggestMark(db, t, name);
+  d.innerHTML = `<form><h2>${gbp(Math.abs(t.amount))} ${out ? 'to' : 'from'} ${esc(C.nameFrom(t.desc))}</h2><p class="muted">${t.date.split('-').reverse().join('/')} · ${queue.length} to check</p>
+    <label class="f">Person's name<input id="r-name" value="${esc(name)}" autocomplete="off"></label>
+    <label class="f">Group<select id="r-group">${['Personal','Family'].map(g => `<option${g === groupOf(name) ? ' selected' : ''}>${g}</option>`).join('')}</select></label>
+    ${ANSWERS[out ? 'out' : 'in'].map(([k, label]) => `<button type="button" class="btn ${k === likely ? 'primary' : ''}" data-answer="${k}">${label}${k === likely ? ' (suggested)' : ''}</button>`).join('')}
+    <button type="button" class="btn" data-answer="no">Neither</button><button type="button" class="btn" data-answer="never">Never ask about this name</button><button type="button" class="btn" data-answer="later">Ask me later</button></form>`;
+  d.querySelector('form').onsubmit = e => e.preventDefault();
+  let changedGroup = false;
+  $('r-group').onchange = () => { changedGroup = true; };
+  $('r-name').onchange = () => { if (!changedGroup) $('r-group').value = groupOf($('r-name').value); };
+  d.querySelectorAll('[data-answer]').forEach(b => b.onclick = () => {
+    const kind = b.dataset.answer, person = $('r-name').value.trim() || name, key = C.nameFrom(t.imp).toLowerCase();
+    if (kind === 'later') return d.close();
+    if (kind === 'never') { db.people['x:' + key] = 1; touchSettings(); }
+    else if (kind === 'no') upsert('txns', { ...t, checked:true });
+    else {
+      const item = { ...t, type:'lending', mark:{ kind, person } };
+      upsert('txns', item); relink(item, true); setGroup(person, $('r-group').value);
+      db.people['a:' + key] = person; touchSettings();
+    }
+    render(); review();
+  });
+  if (!d.open) d.showModal();
 }
 
 /* ---------- shared pieces ---------- */
@@ -170,7 +202,8 @@ V.home = () => {
   const top = Object.entries(C.totals(db.txns, x => x.account !== 'aqua' && C.inMonth(x, month)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
   const cardTop = Object.entries(C.totals(db.txns, x => x.account === 'aqua' && C.inMonth(x, month)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
-  return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Money in', gbp(t.income))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Lent to people', '−' + gbp(t.lentOut))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
+  const waiting = C.toReview(db).length;
+  return (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Money in', gbp(t.income))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Lent to people', '−' + gbp(t.lentOut))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
   `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Bank and cash spent</span><b>${gbp(t.cashSpend)}</b></a><a href="#card"><span class="muted">Spent on credit card</span><b>${gbp(t.spend - t.cashSpend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
@@ -483,8 +516,9 @@ document.addEventListener('click', e => {
   else if (act === 'doimport') {
     pending.fresh.forEach(t => { const { unsure, ...item } = t; upsert('txns', item); });
     const latest = pending.fresh.map(t => t.date).sort().pop();
-    toast(`${pending.fresh.length} transactions saved.`); month = latest.slice(0,7); pending = null; location.hash = 'spending';
+    toast(`${pending.fresh.length} transactions saved.`); month = latest.slice(0,7); pending = null; location.hash = 'spending'; review();
   }
+  else if (act === 'review') review();
   else if (act === 'cancelimport') { pending = null; render(); }
   else if (act === 'export') exportBackup();
   else if (act === 'csv') exportCsv(id);
@@ -534,6 +568,7 @@ document.addEventListener('change', e => {
 });
 
 render();
+if (!readOnly) review();
 if (readOnly) toast('Saved data could not be read. Export nothing and tell Claude.');
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');

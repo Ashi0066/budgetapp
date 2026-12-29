@@ -316,6 +316,37 @@ function toCSV(rows) {
   return rows.map(r => r.map(cell).join(',')).join('\r\n') + '\r\n';
 }
 
+/* ---------- asking about payments to people ---------- */
+const low = s => String(s || '').trim().toLowerCase();
+const nameFrom = desc => String(desc || '').replace(/••••/g, ' ').replace(/\b(FPO|FPI|BGC|TFR|SO|DD|DEB)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+/* The name used last time for this statement wording, or the wording itself. */
+const personFor = (d, t) => (d.people || {})['a:' + low(nameFrom(t.imp || t.desc))] || nameFrom(t.desc);
+/* Saved choice first, then the same surname as someone already under Family. */
+function guessGroup(people, name) {
+  if (people['p:' + low(name)]) return people['p:' + low(name)];
+  const words = low(name).split(/\s+/), last = words[words.length - 1];
+  const family = words.length > 1 && Object.entries(people).some(([k, v]) => { const w = k.slice(2).split(/\s+/); return k.startsWith('p:') && v === 'Family' && w.length > 1 && w[w.length - 1] === last; });
+  return family ? 'Family' : 'Personal';
+}
+/* Imported bank payments that look like a person and have not been answered. */
+function toReview(d) {
+  const people = d.people || {};
+  return d.txns.filter(t => {
+    if (!t.imp || t.mark || t.checked || t.account === 'aqua' || !['spend','income','lending'].includes(t.type) || t.cat === 'Salary') return false;
+    const name = personFor(d, t);
+    if (people['x:' + low(nameFrom(t.imp))]) return false;
+    return people['a:' + low(nameFrom(t.imp))] != null || (d.loans || []).some(l => low(l.person) === low(name)) || looksLikePerson(t.imp, true);
+  }).sort((a, b) => b.date.localeCompare(a.date));
+}
+/* The likely answer, from what is still outstanding and what was chosen before. */
+function suggestMark(d, t, name) {
+  const open = dir => (d.loans || []).some(l => l.dir === dir && low(l.person) === low(name) && l.amount > paidOn(l));
+  const out = t.amount < 0;
+  if (open(out ? 'owe' : 'lent')) return out ? 'paidback' : 'gotback';
+  const before = d.txns.filter(x => x.mark && low(x.mark.person) === low(name) && (x.amount < 0) === out).sort((a, b) => b.date.localeCompare(a.date))[0];
+  return before ? before.mark.kind : out ? 'lent' : null;
+}
+
 /* ---------- totals ---------- */
 const inMonth = (t, ym) => t.date.slice(0,7) === ym;
 function totals(txns, filter) {
@@ -413,6 +444,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, toCSV, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);
