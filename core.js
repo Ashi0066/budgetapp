@@ -143,6 +143,7 @@ const KEYWORDS = [
 ];
 function classify(desc, amount, account, rules) {
   const up = String(desc).toUpperCase(), r = rules && rules[merchantKey(desc) + (amount < 0 ? '-' : '+')];
+  if (fromPayer(desc, amount, account, rules)) return { type:'income', cat:'Salary' };
   if (r) return { ...r };
   if (account === 'lloyds' && amount < 0 && /AQUA|NEWDAY/.test(up)) return { type:'transfer', cat:'Card payment' };
   if (account === 'aqua' && amount > 0 && /PAYMENT|DIRECT DEBIT|THANK YOU/.test(up)) return { type:'transfer', cat:'Card payment' };
@@ -150,6 +151,14 @@ function classify(desc, amount, account, rules) {
   const hit = KEYWORDS.find(k => k[1].test(up));
   return { type:'spend', cat: hit ? hit[0] : 'Other' };
 }
+/* Money in from the employer named on this device is always salary. */
+function fromPayer(desc, amount, account, rules) {
+  const payer = String((rules && rules.payer) || '').toUpperCase();
+  return !!payer && amount > 0 && account !== 'aqua' && String(desc).toUpperCase().includes(payer);
+}
+/* Pay that lands in the first week belongs to the month before; otherwise to the month it arrives. */
+const payMonth = t => Number(t.date.slice(8,10)) <= 7 ? addMonths(t.date.slice(0,7), -1) : t.date.slice(0,7);
+const isSalary = t => t.type === 'income' && t.cat === 'Salary';
 /* Turns CSV rows into clean transactions. Only date, description and amount are read. */
 function rowsToTxns(rows, cols, account, rules, flip) {
   const out = [], bad = [];
@@ -381,9 +390,11 @@ function totals(txns, filter) {
 function monthSummary(d, ym) {
   const t = totals(d.txns, x => inMonth(x, ym));
   const rec = (d.salary || []).find(r => r.id === ym);
-  const banked = d.txns.some(x => x.type === 'income' && x.cat === 'Salary' && inMonth(x, ym));
-  t.fromLedger = rec && !banked ? rec.actual || rec.expected : 0;
-  t.income += t.fromLedger;
+  const paid = d.txns.filter(x => isSalary(x) && payMonth(x) === ym);
+  t.otherIn = t.income - d.txns.filter(x => isSalary(x) && inMonth(x, ym)).reduce((s, x) => s + x.amount, 0);
+  t.fromLedger = rec && !paid.length ? rec.actual || rec.expected : 0;
+  t.salary = paid.reduce((s, x) => s + x.amount, 0) + t.fromLedger;
+  t.income = t.otherIn + t.salary;
   /* Cash view: what actually left your bank or pocket this month. */
   const own = d.txns.filter(x => inMonth(x, ym));
   t.cashSpend = own.reduce((s, x) => x.type === 'spend' && x.account !== 'aqua' ? s - x.amount : s, 0);
@@ -463,6 +474,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, fromPayer, payMonth, isSalary, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);

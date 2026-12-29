@@ -24,7 +24,7 @@ try {
 } catch (e) { readOnly = true; }
 db.calc = Object.assign(blankCalc(), db.calc);
 
-let month = today().slice(0,7), range = 'month', search = '', catFilter = '', pending = null;
+let month = today().slice(0,7), view = 'month', range = 'month', search = '', catFilter = '', pending = null;
 
 function save() {
   if (readOnly) return toast('Saved data could not be read, so nothing will be overwritten.');
@@ -194,21 +194,43 @@ function monthTotals(ym) { return C.monthSummary(db, ym); }
 const savedIn = ym => db.goals.reduce((s, g) => s + (g.adds || []).filter(a => a.date.startsWith(ym)).reduce((x, a) => x + a.amount, 0), 0);
 const outstanding = dir => db.loans.filter(l => l.dir === dir).reduce((s, l) => s + Math.max(0, l.amount - C.paidOn(l)), 0);
 
+/* The months covered by the Home screen's Month, Year or Tax year choice. */
+function period() {
+  if (view === 'month') return { months:[month], label:monthName(month) };
+  const y = +month.slice(0,4), start = view === 'year' ? `${y}-01` : `${+month.slice(5) >= 4 ? y : y - 1}-04`;
+  return { months:Array.from({ length:12 }, (_, i) => C.addMonths(start, i)), label:view === 'year' ? String(y) : 'tax year ' + C.taxYear(month) };
+}
+const addUp = list => list.reduce((a, b) => { for (const k in b) if (typeof b[k] === 'number') a[k] = (a[k] || 0) + b[k]; return a; }, {});
+function editPayer() {
+  sheet('Who pays your salary?', [{ k:'payer', label:'Name as it shows on your statement', v:db.rules.payer || '' }], o => {
+    const payer = o.payer.toUpperCase();
+    if (payer && payer.length < 3) return 'Type at least 3 letters.';
+    if (payer) db.rules.payer = payer; else delete db.rules.payer;
+    touchSettings();
+    db.txns.filter(t => !t.mark && !C.isSalary(t) && C.fromPayer(t.imp || t.desc, t.amount, t.account, db.rules))
+      .forEach(t => upsert('txns', { ...t, type:'income', cat:'Salary' }));
+  });
+}
+
 /* ---------- screens ---------- */
 const V = {};
 V.home = () => {
-  const t = monthTotals(month), saved = savedIn(month), left = t.cashLeft - saved;
+  const { months, label } = period(), within = x => months.includes(x.date.slice(0,7));
+  const t = addUp(months.map(monthTotals)), saved = months.reduce((s, m) => s + savedIn(m), 0), left = t.cashLeft - saved;
   const sum = (label, v) => `<div class="row"><span>${label}</span><b>${v}</b></div>`;
-  const top = Object.entries(C.totals(db.txns, x => x.account !== 'aqua' && C.inMonth(x, month)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
-  const cardTop = Object.entries(C.totals(db.txns, x => x.account === 'aqua' && C.inMonth(x, month)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
+  const incoming = db.txns.filter(x => x.type === 'income' && months.includes(C.isSalary(x) ? C.payMonth(x) : x.date.slice(0,7))).sort((a,b) => b.date.localeCompare(a.date));
+  const top = Object.entries(C.totals(db.txns, x => x.account !== 'aqua' && within(x)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
+  const cardTop = Object.entries(C.totals(db.txns, x => x.account === 'aqua' && within(x)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
   const waiting = C.toReview(db).length;
-  return (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Money in', gbp(t.income))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Lent to people', '−' + gbp(t.lentOut))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
+  const askPayer = !db.rules.payer && db.txns.some(x => x.type === 'income');
+  return (askPayer ? card('', `<p>Tell the app who pays you, so their payments count as salary.</p>${button('payer', 'Set salary payer', true)}`) : '') + (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(label)}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Salary', gbp(t.salary))}${sum('Other money in', gbp(t.otherIn))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Lent to people', '−' + gbp(t.lentOut))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
   `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Bank and cash spent</span><b>${gbp(t.cashSpend)}</b></a><a href="#card"><span class="muted">Spent on credit card</span><b>${gbp(t.spend - t.cashSpend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
   card('Taking the most: bank and cash', top.length ? top.map(([c, v]) => barLine(c, v, top[0][1])).join('') : empty('Nothing spent from bank or cash yet.')) +
-  card('Taking the most: credit card', cardTop.length ? cardTop.map(([c, v]) => barLine(c, v, cardTop[0][1], '', 's2')).join('') : empty('Nothing spent on the card this month.')) +
+  card('Taking the most: credit card', cardTop.length ? cardTop.map(([c, v]) => barLine(c, v, cardTop[0][1], '', 's2')).join('') : empty('Nothing spent on the card in this period.')) +
+  (incoming.length ? card('', `<details><summary>What is in money in (${incoming.length})</summary>${incoming.map(txnRow).join('')}</details>`) : '') +
   `<div><a class="row" href="#months"><span>All monthly totals</span><b>›</b></a><a class="row" href="#import"><span>Import a statement</span><b>›</b></a></div>`;
 };
 V.spending = () => {
@@ -230,7 +252,7 @@ V.budgets = () => {
 };
 
 /* salary */
-const actualFor = ym => db.txns.filter(t => t.type === 'income' && t.cat === 'Salary' && C.inMonth(t, ym)).reduce((s, t) => s + t.amount, 0);
+const actualFor = ym => db.txns.filter(t => C.isSalary(t) && C.payMonth(t) === ym).reduce((s, t) => s + t.amount, 0);
 function calcInput() { const k = db.calc; return { ...k, taxMonth:C.taxMonth(k.month) }; }
 function payslip() {
   const s = calcInput(), a = C.calcMonth(s), b = C.calcMonth(s, true), g = v => gbp(Math.round(v*100));
@@ -249,7 +271,7 @@ V.salary = () => {
       : `<label class="f">${label}<input data-line="${kind}.${i}.${key}" ${key === 'label' ? '' : 'inputmode="decimal"'} value="${esc(r[key])}"></label>`).join('')}<button class="btn" data-act="rmline" data-id="${kind}.${i}" aria-label="Remove">×</button></div>`).join('')}${button('addline', '+ Add', false, `data-id="${kind}"`)}`;
   const ledger = [...db.salary].sort((a,b) => b.id.localeCompare(a.id));
   const years = [...new Set(ledger.map(r => C.taxYear(r.id)))];
-  return card('Calculator', `<div class="grid2">${inp('salary','Yearly salary (£)')}${inp('month','Pay month','month')}
+  return card('Salary payer', `<p class="muted">${db.rules.payer ? `Money in from ${esc(db.rules.payer)} counts as salary.` : 'Not set.'} Kept on this device only.</p>${button('payer', db.rules.payer ? 'Change' : 'Set salary payer')}`) + card('Calculator', `<div class="grid2">${inp('salary','Yearly salary (£)')}${inp('month','Pay month','month')}
     ${sel('codeSel','Tax code', [...CODES.map(c => [c,c]), ['other','Other']], k.custom ? 'other' : k.code)}${k.custom ? inp('code','Your tax code', 'text') : ''}
     ${sel('region','Where you pay tax', [['ruk','England, Wales, NI'],['scot','Scotland']], k.region)}${inp('hours','Hours a week')}${inp('rate','Own hourly rate (optional)')}
     ${inp('pensionPct','Pension %')}${sel('pensionType','Pension type', [['sacrifice','Salary sacrifice'],['netpay','Net pay'],['ras','Relief at source']], k.pensionType)}
@@ -486,7 +508,7 @@ function render() {
   const r = route(), y = scrollY;
   $('title').textContent = TITLES[r];
   $('period').innerHTML = ['home','spending','budgets','charts'].includes(r)
-    ? `<button class="btn step" data-act="step" data-id="-1" aria-label="Previous month">‹</button><input type="month" id="month" value="${month}" aria-label="Month"><button class="btn step" data-act="step" data-id="1" aria-label="Next month">›</button>` + (r === 'charts' ? ` <select id="range" aria-label="Range">${[['month','Month'],['year','Tax year'],['all','All']].map(([v,t]) => `<option value="${v}"${v === range ? ' selected' : ''}>${t}</option>`).join('')}</select>` : '') : '';
+    ? `${r === 'home' ? `<select id="show" aria-label="Show">${[['month','Month'],['year','Year'],['tax','Tax year']].map(([v,t]) => `<option value="${v}"${v === view ? ' selected' : ''}>${t}</option>`).join('')}</select> ` : ''}<button class="btn step" data-act="step" data-id="-1" aria-label="Previous">‹</button>${r === 'home' && view !== 'month' ? `<b>${esc(period().label.replace('tax year', 'Tax year'))}</b>` : `<input type="month" id="month" value="${month}" aria-label="Month">`}<button class="btn step" data-act="step" data-id="1" aria-label="Next">›</button>` + (r === 'charts' ? ` <select id="range" aria-label="Range">${[['month','Month'],['year','Tax year'],['all','All']].map(([v,t]) => `<option value="${v}"${v === range ? ' selected' : ''}>${t}</option>`).join('')}</select>` : '') : '';
   $('view').innerHTML = V[r]();
   document.querySelectorAll('#tabs a').forEach(a => {
     const on = a.hash === '#' + r || (a.hash === '#more' && ['months','export','budgets','lending','goals','card','import','settings'].includes(r));
@@ -500,8 +522,8 @@ const by = (list, id) => db[list].find(x => x.id === id);
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const act = b.dataset.act, id = b.dataset.id;
-  if (act === 'step') { month = C.addMonths(month, +id); render(); }
-  else if (act === 'openmonth') { month = id; location.hash = 'home'; }
+  if (act === 'step') { month = C.addMonths(month, +id * (route() === 'home' && view !== 'month' ? 12 : 1)); render(); }
+  else if (act === 'openmonth') { month = id; view = 'month'; location.hash = 'home'; }
   else if (act === 'txn') editTxn(id && by('txns', id));
   else if (act === 'budget') editBudget(id);
   else if (act === 'loan') editLoan(id && by('loans', id));
@@ -525,6 +547,7 @@ document.addEventListener('click', e => {
     toast(`${pending.fresh.length} transactions saved${pending.updates.length ? `, ${pending.updates.length} updated` : ''}.`); month = latest.slice(0,7); pending = null; location.hash = 'spending'; review();
   }
   else if (act === 'review') review();
+  else if (act === 'payer') editPayer();
   else if (act === 'cancelimport') { pending = null; render(); }
   else if (act === 'export') exportBackup();
   else if (act === 'csv') exportCsv(id);
@@ -547,6 +570,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const t = e.target, k = t.dataset.calc;
   if (t.id === 'month') { if (t.value) month = t.value; render(); }
+  else if (t.id === 'show') { view = t.value; render(); }
   else if (t.id === 'range') { range = t.value; render(); }
   else if (t.id === 'cat') { catFilter = t.value; render(); }
   else if (k && t.tagName === 'SELECT') {
