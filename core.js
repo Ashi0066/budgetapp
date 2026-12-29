@@ -291,6 +291,7 @@ const BUSINESS = /\b(LTD|LIMITED|PLC|LLP|INC|STORES?|SHOP|BANK|CARD|COUNCIL|PAYM
 function looksLikePerson(desc, imported) {
   const s = String(desc || '').replace(/••••/g, ' ').replace(/\b(FPO|FPI|BGC|TFR|SO|DD|DEB)\b/gi, ' ').replace(/\s+/g, ' ').trim();
   const words = s.split(' ');
+  if (isRemittance(s) || !words.every(w => /\p{L}/u.test(w))) return false;
   if (!s || words.length > 4 || (imported && words.length < 2) || !/^[\p{L}.' -]+$/u.test(s)) return false;
   const up = s.toUpperCase();
   return !BUSINESS.test(up) && !KEYWORDS.some(k => k[1].test(up));
@@ -307,7 +308,7 @@ function linkMark(loans, txn, on) {
     else if (l.auto === key) { removed.push(l.id); changed.delete(l.id); }
   }
   const m = on && txn.mark;
-  if (!m) return { changed:[...changed.values()], removed };
+  if (!m || m.kind === 'sent') return { changed:[...changed.values()], removed };
   const amount = Math.abs(txn.amount), person = m.person.trim();
   const make = (dir, extra) => {
     const id = extra.id || key, i = removed.indexOf(id); if (i >= 0) removed.splice(i, 1);
@@ -346,9 +347,12 @@ function toCSV(rows) {
 
 /* ---------- asking about payments to people ---------- */
 const low = s => String(s || '').trim().toLowerCase();
-const nameFrom = desc => String(desc || '').replace(/••••/g, ' ').replace(/\b(FPO|FPI|BGC|TFR|SO|DD|DEB)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+const nameFrom = desc => String(desc || '').replace(/••••/g, ' ').replace(/\b(FPO|FPI|BGC|TFR|SO|DD|DEB)\b/gi, ' ').split(/\s+/).filter(w => /[\p{L}\d]/u.test(w)).join(' ');
+/* Services used to send money abroad. */
+const REMIT = /ACE ?MONEY|MONEY ?TRANSFER|REMITLY|TAPTAP|WORLDREMIT|WESTERN UNION|MONEYGRAM|SENDWAVE|LEMFI/i;
+const isRemittance = desc => REMIT.test(String(desc || ''));
 /* The name used last time for this statement wording, or the wording itself. */
-const personFor = (d, t) => (d.people || {})['a:' + low(nameFrom(t.imp || t.desc))] || nameFrom(t.desc);
+const personFor = (d, t) => (d.people || {})['a:' + low(nameFrom(t.imp || t.desc))] || (isRemittance(t.imp || t.desc) ? 'Family' : nameFrom(t.desc));
 /* Saved choice first, then the same surname as someone already under Family. */
 function guessGroup(people, name) {
   if (people['p:' + low(name)]) return people['p:' + low(name)];
@@ -363,7 +367,7 @@ function toReview(d) {
     if (!t.imp || t.mark || t.checked || t.account === 'aqua' || !['spend','income','lending'].includes(t.type) || t.cat === 'Salary') return false;
     const name = personFor(d, t);
     if (people['x:' + low(nameFrom(t.imp))]) return false;
-    return people['a:' + low(nameFrom(t.imp))] != null || (d.loans || []).some(l => low(l.person) === low(name)) || looksLikePerson(t.imp, true);
+    return (t.amount < 0 && isRemittance(t.imp)) || people['a:' + low(nameFrom(t.imp))] != null || (d.loans || []).some(l => low(l.person) === low(name)) || looksLikePerson(t.imp, true);
   }).sort((a, b) => b.date.localeCompare(a.date));
 }
 /* The likely answer, from what is still outstanding and what was chosen before. */
@@ -372,7 +376,7 @@ function suggestMark(d, t, name) {
   const out = t.amount < 0;
   if (open(out ? 'owe' : 'lent')) return out ? 'paidback' : 'gotback';
   const before = d.txns.filter(x => x.mark && low(x.mark.person) === low(name) && (x.amount < 0) === out).sort((a, b) => b.date.localeCompare(a.date))[0];
-  return before ? before.mark.kind : out ? 'lent' : null;
+  return before ? before.mark.kind : out ? (isRemittance(t.imp || t.desc) ? 'sent' : 'lent') : null;
 }
 
 /* ---------- totals ---------- */
@@ -398,6 +402,7 @@ function monthSummary(d, ym) {
   /* Cash view: what actually left your bank or pocket this month. */
   const own = d.txns.filter(x => inMonth(x, ym));
   t.cashSpend = own.reduce((s, x) => x.type === 'spend' && x.account !== 'aqua' ? s - x.amount : s, 0);
+  t.familySent = own.reduce((s, x) => x.type === 'spend' && x.cat === 'Family' && x.account !== 'aqua' ? s - x.amount : s, 0);
   t.cardPaid = cardPayments(d.txns).filter(x => x.date.startsWith(ym)).reduce((s, x) => s + x.amount, 0);
   const linked = new Set(d.txns.filter(x => x.mark).map(x => 'tx-' + x.id));
   const repaid = (d.loans || []).filter(l => l.dir === 'owe').flatMap(l => l.payments || []).filter(p => !linked.has(p.id));
@@ -474,6 +479,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, fromPayer, payMonth, isSalary, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, nameFrom, personFor, guessGroup, toReview, suggestMark, toCSV, newOnly, findSimilar, isRemittance, fromPayer, payMonth, isSalary, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);

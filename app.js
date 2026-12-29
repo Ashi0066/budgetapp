@@ -42,7 +42,7 @@ function remove(list, id) { db[list] = db[list].filter(x => x.id !== id); db.del
 let toastTimer;
 function toast(t) { const n = $('toast'); n.textContent = t; n.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => n.hidden = true, 4000); }
 
-const MARKS = { lent:'Lent to', paidback:'Paid back to', gotback:'Paid you back:', borrowed:'Borrowed from' };
+const MARKS = { lent:'Lent to', paidback:'Paid back to', gotback:'Paid you back:', borrowed:'Borrowed from', sent:'Sent to' };
 const known = name => db.loans.some(l => l.person.trim().toLowerCase() === String(name).trim().toLowerCase());
 const GROUPS = ['Personal','Family'];
 const personKey = name => 'p:' + String(name).trim().toLowerCase();
@@ -86,10 +86,10 @@ function sheet(title, fields, onSave, onDelete, extra) {
 const KINDS = [['spend','Spending'],['income','Money in'],['transfer','Card payment'],['lending','Lent, borrowed or repaid'],['saving','Moved to savings']];
 function editTxn(t) {
   const n = t || { date:today(), desc:'', amount:0, account:'lloyds', type:'spend', cat:'Groceries' };
-  const person = !t || t.mark || t.isPerson || (t.account !== 'aqua' && (known(t.desc) || C.looksLikePerson(t.desc, !!t.imp)));
+  const person = !t || t.mark || t.isPerson || (t.account !== 'aqua' && (known(t.desc) || C.isRemittance(t.imp || t.desc) || C.looksLikePerson(t.desc, !!t.imp)));
   const marks = n.amount > 0 && t ? [['','Not marked'],['gotback','They paid me back'],['borrowed','I borrowed this from them']]
-    : t ? [['','Not marked'],['lent','Lent'],['paidback','Paid back']]
-    : [['','Not marked'],['lent','Lent'],['paidback','Paid back'],['gotback','They paid me back'],['borrowed','I borrowed this from them']];
+    : t ? [['','Not marked'],['sent','Sent to family'],['lent','Lent'],['paidback','Paid back']]
+    : [['','Not marked'],['sent','Sent to family'],['lent','Lent'],['paidback','Paid back'],['gotback','They paid me back'],['borrowed','I borrowed this from them']];
   const markFields = person ? [{ k:'mark', label:'Money between you and a person', type:'select', options:marks, v:n.mark ? n.mark.kind : '' },
     { k:'person', label:"Person's name", v:n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '' },
     { k:'group', label:'Group', type:'select', options:groupChoices, v:savedGroup(n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '') }] : [];
@@ -106,19 +106,20 @@ function editTxn(t) {
     const abs = Math.abs(P(o.amount));
     const mark = o.mark ? { kind:o.mark, person:o.person } : null;
     if (mark) {
+      if (mark.kind === 'sent' && !mark.person) mark.person = 'Family';
       if (!mark.person) return "Type the person's name.";
       if (o.account === 'aqua') return 'Card purchases cannot be marked. Use Lloyds or Cash.';
-      if (!(t && t.isPerson) && !known(mark.person) && !C.looksLikePerson(mark.person, false)) return "That looks like a business. Enter a person's name.";
+      if (mark.kind !== 'sent' && !(t && t.isPerson) && !known(mark.person) && !C.looksLikePerson(mark.person, false)) return "That looks like a business. Enter a person's name.";
     }
-    const type = mark ? 'lending' : o.type === 'lending' && n.mark ? (n.amount > 0 ? 'income' : 'spend') : o.type;
-    const sign = mark ? (o.mark === 'lent' || o.mark === 'paidback' ? -1 : 1)
+    const type = mark ? (mark.kind === 'sent' ? 'spend' : 'lending') : o.type === 'lending' && n.mark ? (n.amount > 0 ? 'income' : 'spend') : o.type;
+    const sign = mark ? (['lent','paidback','sent'].includes(o.mark) ? -1 : 1)
       : type === 'income' ? 1 : type === 'spend' ? (n.type === 'spend' && n.amount > 0 ? 1 : -1) : o.dir === 'in' ? 1 : -1;
-    const cat = type === 'income' ? (INCOME.includes(o.cat) ? o.cat : 'Other income') : type === 'transfer' ? 'Card payment' : o.cat;
+    const cat = mark && mark.kind === 'sent' ? 'Family' : type === 'income' ? (INCOME.includes(o.cat) ? o.cat : 'Other income') : type === 'transfer' ? 'Card payment' : o.cat;
     const item = { ...n, id:n.id || uid(), amount:sign*abs, type, cat, desc:o.desc || (mark ? mark.person : cat), date:o.date, account:o.account };
     if (mark) item.mark = mark; else delete item.mark;
     upsert('txns', item);
     relink(item, true);
-    if (mark) setGroup(mark.person, o.group);
+    if (mark) setGroup(mark.person, mark.kind === 'sent' ? 'Family' : o.group);
     if (t && t.imp && !mark && !n.mark && type !== 'lending' && (t.cat !== cat || t.type !== type)) { db.rules[C.merchantKey(t.imp) + (t.amount < 0 ? '-' : '+')] = { type, cat }; touchSettings(); }
   }, t && (() => { relink(t, false); remove('txns', t.id); }),
   t && !person && t.account !== 'aqua' ? { label:'This is a person, not a shop', run:() => editTxn({ ...t, isPerson:true }) } : null);
@@ -154,7 +155,7 @@ function editGoal(g) {
 }
 
 /* ---------- ask about payments to people ---------- */
-const ANSWERS = { out:[['lent','I lent this'],['paidback','I paid them back']], in:[['gotback','They paid me back'],['borrowed','I borrowed this']] };
+const ANSWERS = { out:[['sent','Sent to family'],['lent','I lent this'],['paidback','I paid them back']], in:[['gotback','They paid me back'],['borrowed','I borrowed this']] };
 function review() {
   const d = $('sheet'), queue = C.toReview(db), t = queue[0];
   if (!t) { if (d.open) d.close(); return; }
@@ -174,8 +175,9 @@ function review() {
     if (kind === 'never') { db.people['x:' + key] = 1; touchSettings(); }
     else if (kind === 'no') upsert('txns', { ...t, checked:true });
     else {
-      const item = { ...t, type:'lending', mark:{ kind, person } };
-      upsert('txns', item); relink(item, true); setGroup(person, $('r-group').value);
+      const sent = kind === 'sent';
+      const item = { ...t, type:sent ? 'spend' : 'lending', cat:sent ? 'Family' : t.cat, mark:{ kind, person } };
+      upsert('txns', item); relink(item, true); setGroup(person, sent ? 'Family' : $('r-group').value);
       db.people['a:' + key] = person; touchSettings();
     }
     render(); review();
@@ -224,8 +226,8 @@ V.home = () => {
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
   const waiting = C.toReview(db).length;
   const askPayer = !db.rules.payer && db.txns.some(x => x.type === 'income');
-  return (askPayer ? card('', `<p>Tell the app who pays you, so their payments count as salary.</p>${button('payer', 'Set salary payer', true)}`) : '') + (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(label)}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Salary', gbp(t.salary))}${sum('Other money in', gbp(t.otherIn))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Lent to people', '−' + gbp(t.lentOut))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
-  `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Bank and cash spent</span><b>${gbp(t.cashSpend)}</b></a><a href="#card"><span class="muted">Spent on credit card</span><b>${gbp(t.spend - t.cashSpend)}</b></a>
+  return (askPayer ? card('', `<p>Tell the app who pays you, so their payments count as salary.</p>${button('payer', 'Set salary payer', true)}`) : '') + (waiting ? card('', `<p>${waiting} ${waiting === 1 ? 'payment' : 'payments'} to people to check.</p>${button('review', 'Check now', true)}`) : '') + card('', `<p class="muted">Left in ${esc(label)}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Salary', gbp(t.salary))}${sum('Other money in', gbp(t.otherIn))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend - t.familySent))}${sum('<a href="#family">Sent to family</a>', '−' + gbp(t.familySent))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Lent to people', '−' + gbp(t.lentOut))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
+  `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Bank and cash spent</span><b>${gbp(t.cashSpend - t.familySent)}</b></a><a href="#family"><span class="muted">Sent to family</span><b>${gbp(t.familySent)}</b></a><a href="#card"><span class="muted">Spent on credit card</span><b>${gbp(t.spend - t.cashSpend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
   card('Taking the most: bank and cash', top.length ? top.map(([c, v]) => barLine(c, v, top[0][1])).join('') : empty('Nothing spent from bank or cash yet.')) +
@@ -310,6 +312,17 @@ V.lending = () => {
     card('Repayments', repayments.length ? repayments.map(p => `<div class="row"><span>${esc(p.person)}<small>${p.date.split('-').reverse().join('/')} · ${p.dir === 'owe' ? 'I paid back' : 'Paid me back'} · ${groupOf(p.person)}</small></span><b class="${p.dir === 'lent' ? 'good' : ''}">${gbp(p.amount)}</b></div>`).join('') : empty('No repayments yet.')) +
     button('loan', '+ New record', true);
 };
+V.family = () => {
+  const sent = db.txns.filter(t => t.type === 'spend' && t.cat === 'Family').sort((a,b) => b.date.localeCompare(a.date));
+  const sumOf = list => gbp(list.reduce((s, t) => s - t.amount, 0));
+  const line = (label, v) => `<div class="row"><span>${esc(label)}</span><b>${v}</b></div>`;
+  const people = {}; for (const t of sent) { const who = t.mark ? t.mark.person : t.desc; (people[who] = people[who] || []).push(t); }
+  const lending = db.loans.filter(l => groupOf(l.person) === 'Family');
+  return card('Sent to family', line(monthName(month), sumOf(sent.filter(t => C.inMonth(t, month)))) + line(month.slice(0,4), sumOf(sent.filter(t => t.date.startsWith(month.slice(0,4))))) + line('All time', sumOf(sent))) +
+    (sent.length ? card('By person', Object.entries(people).map(([who, list]) => line(who, sumOf(list))).join('')) : '') +
+    card('Payments', sent.length ? sent.map(txnRow).join('') : empty('Nothing yet. Mark a payment as "Sent to family".')) +
+    card('Family lending', lending.length ? lending.map(loanRow).join('') : empty('Nothing recorded.'));
+};
 V.goals = () => db.goals.map(g => {
   const have = (g.adds || []).reduce((s, a) => s + a.amount, 0), need = C.monthlyNeeded(g, today());
   return card(g.name, barLine('Progress', have, g.target, `${gbp(have)} of ${gbp(g.target)}`) +
@@ -372,8 +385,8 @@ const allMonths = () => [...new Set([...db.txns.map(t => t.date), ...db.salary.m
 const n = p => (p || 0) / 100;
 const byDate = list => [...list].sort((a,b) => a.date.localeCompare(b.date));
 const REPORTS = {
-  months:['Monthly totals', () => [['Month','Money in','Borrowed or paid back to you','Bank and cash spending','Card payments','Debts paid back','Lent to people','Goal savings','Left','Spent on credit card'],
-    ...allMonths().map(m => { const t = monthTotals(m), s = savedIn(m); return [m, n(t.income), n(t.lendingIn), n(t.cashSpend), n(t.cardPaid), n(t.debtPaid), n(t.lentOut), n(s), n(t.cashLeft - s), n(t.spend - t.cashSpend)]; })]],
+  months:['Monthly totals', () => [['Month','Money in','Borrowed or paid back to you','Bank and cash spending','Sent to family','Card payments','Debts paid back','Lent to people','Goal savings','Left','Spent on credit card'],
+    ...allMonths().map(m => { const t = monthTotals(m), s = savedIn(m); return [m, n(t.income), n(t.lendingIn), n(t.cashSpend - t.familySent), n(t.familySent), n(t.cardPaid), n(t.debtPaid), n(t.lentOut), n(s), n(t.cashLeft - s), n(t.spend - t.cashSpend)]; })]],
   txns:['Transactions', () => [['Date','Description','Amount','Kind','Category','Account','Person','Marked as','Group'],
     ...byDate(db.txns).map(t => [t.date, t.desc, n(t.amount), (KINDS.find(k => k[0] === t.type) || [,t.type])[1], t.cat, t.account, t.mark ? t.mark.person : '', t.mark ? MARKS[t.mark.kind].replace(':','') : '', t.mark ? groupOf(t.mark.person) : ''])]],
   salary:['Salary ledger', () => [['Month','Tax code','Basic','Overtime','On-call','Expenses','Tax','National Insurance','Pension','Student loan','Deductions','Expected take-home','Actually paid'],
@@ -397,10 +410,10 @@ V.months = () => {
   const line = (label, v) => `<tr><td>${label}</td><td>${v}</td></tr>`;
   return list.length ? list.map(m => {
     const t = monthTotals(m), saved = savedIn(m), left = t.cashLeft - saved;
-    return card(monthName(m), `<table>${line('Money in', gbp(t.income))}${t.lendingIn ? line('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${line('Bank and cash spending', gbp(t.cashSpend))}${line('Card payments', gbp(t.cardPaid))}${line('Debts paid back', gbp(t.debtPaid))}${line('Lent to people', gbp(t.lentOut))}${line('Goal savings', gbp(saved))}<tr><th>Left</th><th class="${left < 0 ? 'bad' : 'good'}">${gbp(left)}</th></tr>${line('Spent on credit card', gbp(t.spend - t.cashSpend))}</table>${button('openmonth', 'Open ' + short(m), false, `data-id="${m}"`)}`);
+    return card(monthName(m), `<table>${line('Money in', gbp(t.income))}${t.lendingIn ? line('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${line('Bank and cash spending', gbp(t.cashSpend - t.familySent))}${line('Sent to family', gbp(t.familySent))}${line('Card payments', gbp(t.cardPaid))}${line('Debts paid back', gbp(t.debtPaid))}${line('Lent to people', gbp(t.lentOut))}${line('Goal savings', gbp(saved))}<tr><th>Left</th><th class="${left < 0 ? 'bad' : 'good'}">${gbp(left)}</th></tr>${line('Spent on credit card', gbp(t.spend - t.cashSpend))}</table>${button('openmonth', 'Open ' + short(m), false, `data-id="${m}"`)}`);
   }).join('') : card('', empty('No months yet. Add a transaction, import a statement or save your salary.'));
 };
-V.more = () => card('', [['months','Monthly totals'],['budgets','Budgets'],['lending','Lending'],['goals','Savings and goals'],['card','Aqua card'],['import','Import a statement'],['export','Export to CSV'],['settings','Backup and settings']].map(([h,t]) => `<a class="row" href="#${h}"><span>${t}</span><b>›</b></a>`).join(''));
+V.more = () => card('', [['months','Monthly totals'],['budgets','Budgets'],['family','Family'],['lending','Lending'],['goals','Savings and goals'],['card','Aqua card'],['import','Import a statement'],['export','Export to CSV'],['settings','Backup and settings']].map(([h,t]) => `<a class="row" href="#${h}"><span>${t}</span><b>›</b></a>`).join(''));
 
 /* import */
 V.import = () => {
@@ -502,16 +515,16 @@ async function readPdf(file) {
 }
 
 /* ---------- events and routing ---------- */
-const TITLES = { export:'Export to CSV', months:'Monthly totals', home:'Home', spending:'Spending', budgets:'Budgets', salary:'Salary', lending:'Lending', goals:'Savings and goals', card:'Credit card', charts:'Charts', import:'Import', settings:'Backup and settings', more:'More' };
+const TITLES = { family:'Family', export:'Export to CSV', months:'Monthly totals', home:'Home', spending:'Spending', budgets:'Budgets', salary:'Salary', lending:'Lending', goals:'Savings and goals', card:'Credit card', charts:'Charts', import:'Import', settings:'Backup and settings', more:'More' };
 const route = () => (location.hash.slice(1) in V ? location.hash.slice(1) : 'home');
 function render() {
   const r = route(), y = scrollY;
   $('title').textContent = TITLES[r];
-  $('period').innerHTML = ['home','spending','budgets','charts'].includes(r)
+  $('period').innerHTML = ['home','spending','budgets','charts','family'].includes(r)
     ? `${r === 'home' ? `<select id="show" aria-label="Show">${[['month','Month'],['year','Year'],['tax','Tax year']].map(([v,t]) => `<option value="${v}"${v === view ? ' selected' : ''}>${t}</option>`).join('')}</select> ` : ''}<button class="btn step" data-act="step" data-id="-1" aria-label="Previous">‹</button>${r === 'home' && view !== 'month' ? `<b>${esc(period().label.replace('tax year', 'Tax year'))}</b>` : `<input type="month" id="month" value="${month}" aria-label="Month">`}<button class="btn step" data-act="step" data-id="1" aria-label="Next">›</button>` + (r === 'charts' ? ` <select id="range" aria-label="Range">${[['month','Month'],['year','Tax year'],['all','All']].map(([v,t]) => `<option value="${v}"${v === range ? ' selected' : ''}>${t}</option>`).join('')}</select>` : '') : '';
   $('view').innerHTML = V[r]();
   document.querySelectorAll('#tabs a').forEach(a => {
-    const on = a.hash === '#' + r || (a.hash === '#more' && ['months','export','budgets','lending','goals','card','import','settings'].includes(r));
+    const on = a.hash === '#' + r || (a.hash === '#more' && ['months','export','family','budgets','lending','goals','card','import','settings'].includes(r));
     if (on) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
   });
   scrollTo(0, y);
