@@ -257,6 +257,65 @@ function newOnly(existing, incoming) {
   return incoming.filter(t => { const k = dupKey(t); if (have[k] > 0) { have[k]--; return false; } return true; });
 }
 
+/* ---------- people: lent and paid back ---------- */
+const BUSINESS = /\b(LTD|LIMITED|PLC|LLP|INC|STORES?|SHOP|BANK|CARD|COUNCIL|PAYMENT|DIRECT|MARKET|SERVICES?|ONLINE|UK|CO|CLUB|GARAGE|CENTRE|AQUA|NEWDAY|PAYPAL|KLARNA|SALARY|PAYROLL|WAGES|TRANSFER|SAVINGS?|FINANCE|INSURANCE|MOTORS|FOODS?)\b/;
+/* A guess: short, only letters, and nothing that looks like a business. */
+function looksLikePerson(desc, imported) {
+  const s = String(desc || '').replace(/••••/g, ' ').replace(/\b(FPO|FPI|BGC|TFR|SO|DD|DEB)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  const words = s.split(' ');
+  if (!s || words.length > 4 || (imported && words.length < 2) || !/^[\p{L}.' -]+$/u.test(s)) return false;
+  const up = s.toUpperCase();
+  return !BUSINESS.test(up) && !KEYWORDS.some(k => k[1].test(up));
+}
+const samePerson = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+/* Lending records after linking or unlinking one marked transaction. Returns { changed, removed }. */
+function linkMark(loans, txn, on) {
+  const key = 'tx-' + txn.id, changed = new Map(), removed = [];
+  const copy = l => { if (!changed.has(l.id)) changed.set(l.id, { ...l, payments:[...(l.payments || [])] }); return changed.get(l.id); };
+  const now = () => loans.map(l => changed.get(l.id) || l).filter(l => !removed.includes(l.id));
+  for (const l of loans) {
+    if ((l.payments || []).some(p => p.id === key)) { const n = copy(l); n.payments = n.payments.filter(p => p.id !== key); }
+    if (l.id === key) { if ((changed.get(l.id) || l).payments?.length) continue; removed.push(l.id); changed.delete(l.id); }
+    else if (l.auto === key) { removed.push(l.id); changed.delete(l.id); }
+  }
+  const m = on && txn.mark;
+  if (!m) return { changed:[...changed.values()], removed };
+  const amount = Math.abs(txn.amount), person = m.person.trim();
+  const make = (dir, extra) => {
+    const id = extra.id || key, i = removed.indexOf(id); if (i >= 0) removed.splice(i, 1);
+    changed.set(id, { id, person, dir, amount, due:'', note:'From a transaction', payments:[], ...extra });
+  };
+  if (m.kind === 'lent' || m.kind === 'borrowed') {
+    const dir = m.kind === 'lent' ? 'lent' : 'owe', old = loans.find(l => l.id === key);
+    if (old && (old.payments || []).length) { removed.splice(0, removed.length, ...removed.filter(x => x !== key)); Object.assign(copy(old), { person, dir, amount }); }
+    else if (!now().some(l => l.dir === dir && samePerson(l.person, person) && l.amount === amount && l.id !== key && l.note !== 'From a transaction')) make(dir, {});
+  } else {
+    const dir = m.kind === 'paidback' ? 'owe' : 'lent';
+    const theirs = now().filter(l => l.dir === dir && samePerson(l.person, person));
+    const typed = theirs.find(l => (l.payments || []).some(p => !p.id.startsWith('tx-') && p.amount === amount && near(p.date, txn.date)));
+    if (typed) { const n = copy(typed), i = n.payments.findIndex(p => !p.id.startsWith('tx-') && p.amount === amount && near(p.date, txn.date)); n.payments[i] = { ...n.payments[i], id:key }; }
+    else {
+      let rest = amount;
+      for (const l of theirs) {
+        const due = l.amount - paidOn(changed.get(l.id) || l);
+        if (rest > 0 && due > 0) { const part = Math.min(due, rest); copy(l).payments.push({ id:key, date:txn.date, amount:part }); rest -= part; }
+      }
+      if (rest > 0) make(dir, { id:key + '-x', auto:key, amount:rest, payments:[{ id:key, date:txn.date, amount:rest }] });
+    }
+  }
+  return { changed:[...changed.values()], removed };
+}
+
+/* Cells that a spreadsheet would run as formulas are kept as text. */
+function toCSV(rows) {
+  const cell = v => {
+    let s = v == null ? '' : String(v);
+    if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return rows.map(r => r.map(cell).join(',')).join('\r\n') + '\r\n';
+}
+
 /* ---------- totals ---------- */
 const inMonth = (t, ym) => t.date.slice(0,7) === ym;
 function totals(txns, filter) {
@@ -279,17 +338,20 @@ function monthSummary(d, ym) {
   const own = d.txns.filter(x => inMonth(x, ym));
   t.cashSpend = own.reduce((s, x) => x.type === 'spend' && x.account !== 'aqua' ? s - x.amount : s, 0);
   t.cardPaid = cardPayments(d.txns).filter(x => x.date.startsWith(ym)).reduce((s, x) => s + x.amount, 0);
-  const repaid = (d.loans || []).filter(l => l.dir === 'owe').flatMap(l => l.payments || []);
+  const linked = new Set(d.txns.filter(x => x.mark).map(x => 'tx-' + x.id));
+  const repaid = (d.loans || []).filter(l => l.dir === 'owe').flatMap(l => l.payments || []).filter(p => !linked.has(p.id));
   const unmatched = [...repaid];
-  let otherOut = 0; t.lendingIn = 0;
+  let otherOut = 0; t.lendingIn = 0; t.lentOut = 0;
   for (const x of d.txns) {
     if (x.type !== 'lending') continue;
     if (x.amount > 0) { if (inMonth(x, ym)) t.lendingIn += x.amount; continue; }
+    if (x.mark && x.mark.kind === 'lent') { if (inMonth(x, ym)) t.lentOut -= x.amount; continue; }
+    if (x.mark) { if (inMonth(x, ym)) otherOut -= x.amount; continue; }
     const i = unmatched.findIndex(p => p.amount === -x.amount && near(p.date, x.date));
     if (i >= 0) unmatched.splice(i, 1); else if (inMonth(x, ym)) otherOut -= x.amount;
   }
   t.debtPaid = otherOut + repaid.filter(p => p.date.startsWith(ym)).reduce((s, p) => s + p.amount, 0);
-  t.cashLeft = t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid;
+  t.cashLeft = t.income + t.lendingIn - t.cashSpend - t.cardPaid - t.debtPaid - t.lentOut;
   return t;
 }
 const near = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) <= 5 * 864e5;
@@ -351,6 +413,6 @@ function merge(a, b) {
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,
-  mask, merchantKey, classify, rowsToTxns, pdfToTxns, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
+  mask, merchantKey, classify, rowsToTxns, pdfToTxns, looksLikePerson, linkMark, toCSV, newOnly, totals, inMonth, monthSummary, cardOwed, paidOn, monthlyNeeded, recurring, merge };
 if (typeof module !== 'undefined') module.exports = api; else root.Core = api;
 })(this);
