@@ -131,13 +131,15 @@ const V = {};
 V.home = () => {
   const t = monthTotals(month), saved = savedIn(month), left = t.cashLeft - saved;
   const sum = (label, v) => `<div class="row"><span>${label}</span><b>${v}</b></div>`;
-  const top = Object.entries(t.cats).sort((a,b) => b[1]-a[1]).slice(0,3);
+  const top = Object.entries(C.totals(db.txns, x => x.account !== 'aqua' && C.inMonth(x, month)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
+  const cardTop = Object.entries(C.totals(db.txns, x => x.account === 'aqua' && C.inMonth(x, month)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]).slice(0,3);
   const totalSaved = db.goals.reduce((s, g) => s + (g.adds || []).reduce((x, a) => x + a.amount, 0), 0);
   return card('', `<p class="muted">Left in ${esc(monthName(month))}</p><span class="big ${left < 0 ? 'bad' : ''}">${gbp(left)}</span>${t.fromLedger ? `<p class="muted">Includes ${gbp(t.fromLedger)} salary from your ledger.</p>` : t.income ? '' : '<p class="muted">No pay counted yet: save this month on the Salary screen.</p>'}<div>${sum('Money in', gbp(t.income))}${t.lendingIn ? sum('Borrowed or paid back to you', gbp(t.lendingIn)) : ''}${sum('Bank and cash spending', '−' + gbp(t.cashSpend))}${sum('Card payments', '−' + gbp(t.cardPaid))}${sum('Debts paid back', '−' + gbp(t.debtPaid))}${sum('Goal savings', '−' + gbp(saved))}</div><p class="muted">Card purchases come off when you pay the card.</p>${button('txn', '+ Add transaction', true)}`) +
-  `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Spent</span><b>${gbp(t.spend)}</b></a>
+  `<div class="stats"><a href="#spending"><span class="muted">Money in</span><b>${gbp(t.income)}</b></a><a href="#spending"><span class="muted">Bank and cash spent</span><b>${gbp(t.cashSpend)}</b></a><a href="#card"><span class="muted">Spent on credit card</span><b>${gbp(t.spend - t.cashSpend)}</b></a>
   <a href="#goals"><span class="muted">Saved in goals</span><b>${gbp(totalSaved)}</b></a><a href="#card"><span class="muted">Owed on Aqua</span><b>${gbp(C.cardOwed(db))}</b></a>
   <a href="#lending"><span class="muted">Owed to you</span><b>${gbp(outstanding('lent'))}</b></a><a href="#lending"><span class="muted">You owe</span><b>${gbp(outstanding('owe'))}</b></a></div>` +
-  card('Taking the most this month', top.length ? top.map(([c, v]) => barLine(c, v, top[0][1])).join('') : empty('Nothing spent yet. Add a transaction or import a statement.')) +
+  card('Taking the most: bank and cash', top.length ? top.map(([c, v]) => barLine(c, v, top[0][1])).join('') : empty('Nothing spent from bank or cash yet.')) +
+  card('Taking the most: credit card', cardTop.length ? cardTop.map(([c, v]) => barLine(c, v, cardTop[0][1], '', 's2')).join('') : empty('Nothing spent on the card this month.')) +
   `<div class="actions"><a class="row" href="#import">Import a statement ›</a></div>`;
 };
 V.spending = () => {
@@ -147,7 +149,8 @@ V.spending = () => {
   if (search) list = list.filter(t => (t.desc + ' ' + t.cat).toLowerCase().includes(search.toLowerCase()));
   return `<div class="actions">${button('txn', '+ Add', true)}<a class="btn" style="display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--accent)" href="#import">Import</a></div>
   <div class="grid2"><input id="search" type="search" placeholder="Search" value="${esc(search)}" aria-label="Search"><select id="cat" aria-label="Category"><option value="">All categories</option>${cats.map(c => `<option${c === catFilter ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></div>` +
-  card('', list.length ? list.map(txnRow).join('') : empty('No transactions to show for this month.'));
+  [['Bank and cash', list.filter(t => t.account !== 'aqua')], ['Credit card', list.filter(t => t.account === 'aqua')]].map(([name, part]) =>
+    card(`${name}: ${gbp(-part.reduce((s, t) => t.type === 'spend' ? s + t.amount : s, 0))} spent`, part.length ? part.map(txnRow).join('') : empty('Nothing to show for this month.'))).join('');
 };
 V.budgets = () => {
   const t = monthTotals(month);
@@ -251,8 +254,12 @@ V.charts = () => {
       (rec.length ? `<p class="muted">Repeat payments (3+ months)</p>` + rec.map(r => li(r.name, gbp(r.amount))).join('') : '') +
       (need.length ? `<p class="muted">Needed each month for your goals</p>` + need.map(([n,v]) => li(n, gbp(v))).join('') : '') +
       `<p class="muted">Calculated from your own entries. Not financial advice.</p>`) +
-  card('Where the money goes', cats.length ? cats.map(([c,v]) => barLine(c, v, cats[0][1], `${gbp(v)} · ${Math.round(v / cats.reduce((s,x) => s+x[1],0) * 100)}%`)).join('') : empty('No spending in this period.')) +
-  card('Money in against spending', `<div class="legend"><span><i></i>Money in</span><span><i class="s2"></i>Spending</span></div>` + series.map(s => `<div class="chart"><div class="top"><span>${short(s.m)}</span><b>${gbp(s.income)} / ${gbp(s.spend)}</b></div><div class="bar"><i style="width:${s.income/max*100}%"></i></div><div class="bar"><i class="s2" style="width:${Math.max(0,s.spend)/max*100}%"></i></div></div>`).join('')) +
+  [['Where bank and cash money goes', x => x.account !== 'aqua', ''], ['Where credit card money goes', x => x.account === 'aqua', 's2']].map(([name, match, colour]) => {
+    const part = Object.entries(C.totals(db.txns, x => match(x) && inRange(x.date)).cats).filter(c => c[1] > 0).sort((a,b) => b[1]-a[1]);
+    const all = part.reduce((s,x) => s+x[1], 0);
+    return card(name, part.length ? part.map(([c,v]) => barLine(c, v, part[0][1], `${gbp(v)} · ${Math.round(v / all * 100)}%`, colour)).join('') : empty('No spending in this period.'));
+  }).join('') +
+  card('Money in against spending', `<div class="legend"><span><i></i>Money in</span><span><i class="s2"></i>All spending, card included</span></div>` + series.map(s => `<div class="chart"><div class="top"><span>${short(s.m)}</span><b>${gbp(s.income)} / ${gbp(s.spend)}</b></div><div class="bar"><i style="width:${s.income/max*100}%"></i></div><div class="bar"><i class="s2" style="width:${Math.max(0,s.spend)/max*100}%"></i></div></div>`).join('')) +
   card('Salary by month', pay.length ? `<div class="legend"><span><i></i>Basic</span><span><i class="s2"></i>Overtime</span><span><i class="s3"></i>On-call</span><span><i class="s4"></i>Expenses</span></div>` + pay.map(r => `<div class="chart"><div class="top"><span>${short(r.id)}</span><b>${gbp(r.actual || actualFor(r.id) || r.expected)} take-home</b></div><div class="bar">${[['basic',''],['overtime','s2'],['ooh','s3'],['expenses','s4']].map(([k,c]) => `<i class="${c}" style="width:${r[k]/payMax*100}%"></i>`).join('')}</div></div>`).join('') : empty('Save months in the salary ledger to see them here.')) +
   card('Category trend', `<select id="cat" aria-label="Category">${CATS.map(c => `<option${c === trendCat ? ' selected' : ''}>${c}</option>`).join('')}</select>` + months.map((m,i) => barLine(short(m), trend[i], Math.max(1,...trend))).join('')) +
   card(`Budget against actual (${short(month)})`, budgets.length ? budgets.map(([c,l]) => barLine(c, now.cats[c] || 0, l, `${gbp(now.cats[c] || 0)} of ${gbp(l)}`, (now.cats[c] || 0) > l ? 'over' : '')).join('') : empty('Set limits under More, Budgets.')) +
