@@ -50,3 +50,4 @@ dialog form{display:flex;flex-direction:column;gap:12px}
 #toast{position:fixed;left:16px;right:16px;bottom:calc(90px + env(safe-area-inset-bottom));margin:0 auto;max-width:480px;background:var(--ink);color:var(--bg);padding:12px 14px;border-radius:12px;font-size:14px}
 #period #show{flex:1 0 100%}
 #period:has(#show){flex-basis:100%}
+.row>span a{color:var(--accent);text-decoration:none}
