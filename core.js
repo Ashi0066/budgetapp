@@ -409,7 +409,7 @@ function merge(a, b) {
     out[k] = Object.values(by).filter(x => !(out.del[x.id] >= (x.u || 0)));
   }
   const newer = (b.settingsAt || 0) > (a.settingsAt || 0);
-  for (const k of ['budgets','rules','cardOpening','calc','settingsAt']) if (newer && b[k] !== undefined) out[k] = b[k];
+  for (const k of ['budgets','rules','people','cardOpening','calc','settingsAt']) if (newer && b[k] !== undefined) out[k] = b[k];
   return out;
 }
 const api = { RATES, parseCode, calcMonth, taxMonth, taxYear, addMonths, parseCSV, guessColumns, parseDate, parsePence,

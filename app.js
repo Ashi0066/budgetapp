@@ -15,7 +15,7 @@ const CATS = ['Groceries','Eating out','Transport','Bills','Rent or mortgage','S
 const INCOME = ['Salary','Other income'];
 const CODES = ['884LX','1257L','BR','0T','D0'];
 const blankCalc = () => ({ salary:'', hours:37.5, rate:'', code:'884LX', custom:false, region:'ruk', month:today().slice(0,7), pensionPct:'', pensionType:'sacrifice', loan:'none', pg:false, overtime:[], ooh:[], expenses:[], deductions:[] });
-const blank = () => ({ v:1, txns:[], salary:[], loans:[], goals:[], budgets:{}, rules:{}, cardOpening:0, calc:blankCalc(), del:{}, settingsAt:0 });
+const blank = () => ({ v:1, txns:[], salary:[], loans:[], goals:[], budgets:{}, rules:{}, people:{}, cardOpening:0, calc:blankCalc(), del:{}, settingsAt:0 });
 
 let db = blank(), readOnly = false;
 try {
@@ -44,6 +44,10 @@ function toast(t) { const n = $('toast'); n.textContent = t; n.hidden = false; c
 
 const MARKS = { lent:'Lent to', paidback:'Paid back to', gotback:'Paid you back:', borrowed:'Borrowed from' };
 const known = name => db.loans.some(l => l.person.trim().toLowerCase() === String(name).trim().toLowerCase());
+const GROUPS = ['Personal','Family'];
+const personKey = name => 'p:' + String(name).trim().toLowerCase();
+const groupOf = name => db.people[personKey(name)] || 'Personal';
+function setGroup(name, group) { if (group === groupOf(name)) return; db.people[personKey(name)] = group; touchSettings(); }
 function relink(txn, on) {
   const r = C.linkMark(db.loans, txn, on);
   r.removed.forEach(id => remove('loans', id));
@@ -85,7 +89,8 @@ function editTxn(t) {
     : t ? [['','Not marked'],['lent','Lent'],['paidback','Paid back']]
     : [['','Not marked'],['lent','Lent'],['paidback','Paid back'],['gotback','They paid me back'],['borrowed','I borrowed this from them']];
   const markFields = person ? [{ k:'mark', label:'Money between you and a person', type:'select', options:marks, v:n.mark ? n.mark.kind : '' },
-    { k:'person', label:"Person's name", v:n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '' }] : [];
+    { k:'person', label:"Person's name", v:n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '' },
+    { k:'group', label:'Group', type:'select', options:GROUPS, v:groupOf(n.mark ? n.mark.person : t ? t.desc.replace(/••••/g, '').trim() : '') }] : [];
   sheet(t ? 'Edit transaction' : 'Add transaction', [
     { k:'amount', label:'Amount (£)', type:'money', v:pounds(Math.abs(n.amount)), required:true },
     ...markFields,
@@ -111,6 +116,7 @@ function editTxn(t) {
     if (mark) item.mark = mark; else delete item.mark;
     upsert('txns', item);
     relink(item, true);
+    if (mark) setGroup(mark.person, o.group);
     if (t && t.imp && !mark && !n.mark && type !== 'lending' && (t.cat !== cat || t.type !== type)) { db.rules[C.merchantKey(t.imp) + (t.amount < 0 ? '-' : '+')] = { type, cat }; touchSettings(); }
   }, t && (() => { relink(t, false); remove('txns', t.id); }),
   t && !person && t.account !== 'aqua' ? { label:'This is a person, not a shop', run:() => editTxn({ ...t, isPerson:true }) } : null);
@@ -125,11 +131,12 @@ function editLoan(l) {
   const n = l || { person:'', dir:'lent', amount:0, due:'', note:'', payments:[] };
   sheet(l ? 'Edit' : 'New lending record', [
     { k:'person', label:'Person', v:n.person, required:true },
+    { k:'group', label:'Group', type:'select', options:GROUPS, v:groupOf(n.person) },
     { k:'dir', label:'Which way', type:'select', options:[['lent','I lent them money'],['owe','I owe them']], v:n.dir },
     { k:'amount', label:'Amount (£)', type:'money', v:pounds(n.amount), required:true },
     { k:'due', label:'Due date (optional)', type:'date', v:n.due },
     { k:'note', label:'Note', v:n.note }
-  ], o => upsert('loans', { ...n, ...o, amount:Math.abs(P(o.amount)) }), l && (() => remove('loans', l.id)));
+  ], o => { const { group, ...rest } = o; upsert('loans', { ...n, ...rest, amount:Math.abs(P(o.amount)) }); setGroup(o.person, group); }, l && (() => remove('loans', l.id)));
 }
 function addPart(list, item, key, title) {
   sheet(title, [{ k:'amount', label:'Amount (£)', type:'money', required:true }, { k:'date', label:'Date', type:'date', v:today(), required:true }],
@@ -233,13 +240,21 @@ function savePay() {
   toast(`${monthName(s.month)} saved.`);
 }
 
-V.lending = () => ['lent','owe'].map(dir => {
-  const list = db.loans.filter(l => l.dir === dir);
-  return card(dir === 'lent' ? `Owed to you: ${gbp(outstanding(dir))}` : `You owe: ${gbp(outstanding(dir))}`, list.length ? list.map(l => {
-    const left = l.amount - C.paidOn(l), late = left > 0 && l.due && l.due < today();
-    return `<div class="chart"><button class="row" data-act="loan" data-id="${l.id}"><span>${esc(l.person)}<small class="${late ? 'bad' : ''}">${left <= 0 ? 'Settled' : `${gbp(C.paidOn(l))} of ${gbp(l.amount)} repaid${l.due ? ' · due ' + l.due.split('-').reverse().join('/') : ''}`}${l.note ? ' · ' + esc(l.note) : ''}</small></span><b>${gbp(Math.max(0,left))}</b></button>${left > 0 ? button('repay', 'Record a repayment', false, `data-id="${l.id}"`) : ''}</div>`;
-  }).join('') : empty('Nothing recorded.'));
-}).join('') + button('loan', '+ New record', true);
+function loanRow(l) {
+  const left = l.amount - C.paidOn(l), late = left > 0 && l.due && l.due < today();
+  return `<div class="chart"><button class="row" data-act="loan" data-id="${l.id}"><span>${esc(l.person)}<small class="${late ? 'bad' : ''}">${l.dir === 'lent' ? 'Lent' : 'I owe'} · ${left <= 0 ? 'Settled' : `${gbp(C.paidOn(l))} of ${gbp(l.amount)} repaid${l.due ? ' · due ' + l.due.split('-').reverse().join('/') : ''}`}${l.note ? ' · ' + esc(l.note) : ''}</small></span><b>${gbp(Math.max(0,left))}</b></button>${left > 0 ? button('repay', 'Record a repayment', false, `data-id="${l.id}"`) : ''}</div>`;
+}
+V.lending = () => {
+  const owed = (list, dir) => list.filter(l => l.dir === dir).reduce((s, l) => s + Math.max(0, l.amount - C.paidOn(l)), 0);
+  const repayments = db.loans.flatMap(l => (l.payments || []).map(p => ({ ...p, person:l.person, dir:l.dir }))).sort((a,b) => b.date.localeCompare(a.date));
+  return `<p class="muted">Owed to you: ${gbp(outstanding('lent'))} · You owe: ${gbp(outstanding('owe'))}</p>` +
+    ['Family','Personal'].map(group => {
+      const list = db.loans.filter(l => groupOf(l.person) === group);
+      return card(`${group} lending`, `<p class="muted">Owed to you ${gbp(owed(list,'lent'))} · you owe ${gbp(owed(list,'owe'))}</p>` + (list.length ? list.map(loanRow).join('') : empty('Nothing recorded.')));
+    }).join('') +
+    card('Repayments', repayments.length ? repayments.map(p => `<div class="row"><span>${esc(p.person)}<small>${p.date.split('-').reverse().join('/')} · ${p.dir === 'owe' ? 'I paid back' : 'Paid me back'} · ${groupOf(p.person)}</small></span><b class="${p.dir === 'lent' ? 'good' : ''}">${gbp(p.amount)}</b></div>`).join('') : empty('No repayments yet.')) +
+    button('loan', '+ New record', true);
+};
 V.goals = () => db.goals.map(g => {
   const have = (g.adds || []).reduce((s, a) => s + a.amount, 0), need = C.monthlyNeeded(g, today());
   return card(g.name, barLine('Progress', have, g.target, `${gbp(have)} of ${gbp(g.target)}`) +
@@ -304,12 +319,14 @@ const byDate = list => [...list].sort((a,b) => a.date.localeCompare(b.date));
 const REPORTS = {
   months:['Monthly totals', () => [['Month','Money in','Borrowed or paid back to you','Bank and cash spending','Card payments','Debts paid back','Lent to people','Goal savings','Left','Spent on credit card'],
     ...allMonths().map(m => { const t = monthTotals(m), s = savedIn(m); return [m, n(t.income), n(t.lendingIn), n(t.cashSpend), n(t.cardPaid), n(t.debtPaid), n(t.lentOut), n(s), n(t.cashLeft - s), n(t.spend - t.cashSpend)]; })]],
-  txns:['Transactions', () => [['Date','Description','Amount','Kind','Category','Account','Person','Marked as'],
-    ...byDate(db.txns).map(t => [t.date, t.desc, n(t.amount), (KINDS.find(k => k[0] === t.type) || [,t.type])[1], t.cat, t.account, t.mark ? t.mark.person : '', t.mark ? MARKS[t.mark.kind].replace(':','') : ''])]],
+  txns:['Transactions', () => [['Date','Description','Amount','Kind','Category','Account','Person','Marked as','Group'],
+    ...byDate(db.txns).map(t => [t.date, t.desc, n(t.amount), (KINDS.find(k => k[0] === t.type) || [,t.type])[1], t.cat, t.account, t.mark ? t.mark.person : '', t.mark ? MARKS[t.mark.kind].replace(':','') : '', t.mark ? groupOf(t.mark.person) : ''])]],
   salary:['Salary ledger', () => [['Month','Tax code','Basic','Overtime','On-call','Expenses','Tax','National Insurance','Pension','Student loan','Deductions','Expected take-home','Actually paid'],
     ...[...db.salary].sort((a,b) => a.id.localeCompare(b.id)).map(r => [r.id, r.code, n(r.basic), n(r.overtime), n(r.ooh), n(r.expenses), n(r.tax), n(r.ni), n(r.pension), n(r.loan), n(r.deductions), n(r.expected), r.actual || actualFor(r.id) ? n(r.actual || actualFor(r.id)) : ''])]],
-  lending:['Lending', () => [['Person','Which way','Amount','Repaid','Outstanding','Due','Note'],
-    ...db.loans.map(l => [l.person, l.dir === 'lent' ? 'They owe me' : 'I owe them', n(l.amount), n(C.paidOn(l)), n(Math.max(0, l.amount - C.paidOn(l))), l.due || '', l.note || ''])]],
+  lending:['Lending', () => [['Person','Group','Which way','Amount','Repaid','Outstanding','Due','Note'],
+    ...db.loans.map(l => [l.person, groupOf(l.person), l.dir === 'lent' ? 'They owe me' : 'I owe them', n(l.amount), n(C.paidOn(l)), n(Math.max(0, l.amount - C.paidOn(l))), l.due || '', l.note || ''])]],
+  repayments:['Repayments', () => [['Date','Person','Group','Which way','Amount'],
+    ...byDate(db.loans.flatMap(l => (l.payments || []).map(p => ({ ...p, person:l.person, dir:l.dir })))).map(p => [p.date, p.person, groupOf(p.person), p.dir === 'owe' ? 'I paid back' : 'Paid me back', n(p.amount)])]],
   goals:['Savings goals', () => [['Goal','Target','Saved','Target date'], ...db.goals.map(g => [g.name, n(g.target), n((g.adds || []).reduce((s,a) => s + a.amount, 0)), g.date || ''])]],
   budgets:['Budgets', () => [['Category','Monthly limit'], ...Object.entries(db.budgets).map(([c,v]) => [c, n(v)])]]
 };
